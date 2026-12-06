@@ -163,27 +163,51 @@ class AlphaBetaAgent(BaseAgent):
                 if self._history[k] == 0:
                     del self._history[k]
 
-        # 4. Iterative deepening (skip tight aspiration on shallow depths <= 4)
+        # 4. Iterative deepening with graduated aspiration (150 -> 450 -> inf) & EBF time-stop
         previous_score: Optional[float] = None
+        prev_iter_elapsed = 0.0
+        prev_iter_nodes = 0
+        ebf = 2.5
         for depth in range(1, self.max_depth + 1):
-            if time.perf_counter() >= self._deadline:
+            now = time.perf_counter()
+            remaining = self._deadline - now
+            if remaining <= 0.0:
                 break
+            if depth >= 5 and prev_iter_elapsed > 0.01 and (prev_iter_elapsed * ebf) > (remaining * 0.85):
+                break
+            iter_t0 = now
+            iter_n0 = self._nodes
             try:
                 if previous_score is None or depth <= 4:
                     cur_best_act, cur_best_val = self._search_root(
                         state, search_actions, depth, -math.inf, math.inf
                     )
                 else:
-                    window = max(150.0, abs(previous_score) * 0.25)
-                    asp_alpha = previous_score - window
-                    asp_beta = previous_score + window
+                    w1 = max(150.0, abs(previous_score) * 0.20)
+                    asp_alpha = previous_score - w1
+                    asp_beta = previous_score + w1
                     cur_best_act, cur_best_val = self._search_root(
                         state, search_actions, depth, asp_alpha, asp_beta
                     )
                     if cur_best_val <= asp_alpha or cur_best_val >= asp_beta:
+                        w2 = max(450.0, abs(previous_score) * 0.50)
+                        asp_alpha2 = previous_score - w2
+                        asp_beta2 = previous_score + w2
                         cur_best_act, cur_best_val = self._search_root(
-                            state, search_actions, depth, -math.inf, math.inf
+                            state, search_actions, depth, asp_alpha2, asp_beta2
                         )
+                        if cur_best_val <= asp_alpha2 or cur_best_val >= asp_beta2:
+                            cur_best_act, cur_best_val = self._search_root(
+                                state, search_actions, depth, -math.inf, math.inf
+                            )
+
+                iter_elapsed = time.perf_counter() - iter_t0
+                iter_nodes = max(1, self._nodes - iter_n0)
+                if prev_iter_nodes > 0:
+                    measured_ebf = max(1.5, min(8.0, iter_nodes / prev_iter_nodes))
+                    ebf = 0.5 * ebf + 0.5 * measured_ebf
+                prev_iter_elapsed = iter_elapsed
+                prev_iter_nodes = iter_nodes
 
                 best_action = cur_best_act
                 best_score = cur_best_val
@@ -293,6 +317,10 @@ class AlphaBetaAgent(BaseAgent):
             opp = nxt.current_player()
             for opp_act in nxt.order_actions(nxt.legal_actions()):
                 self._check_time()
+                # In gravity-drop games (Connect-K), probe == opp_act means our own
+                # probe created the threat above itself — not a pre-existing threat.
+                if opp_act == probe:
+                    continue
                 after_opp = nxt.apply_action(opp_act)
                 if after_opp.is_terminal() and after_opp.winner() == opp:
                     if opp_act in actions and opp_act not in seen_threats:
@@ -401,6 +429,12 @@ class AlphaBetaAgent(BaseAgent):
             if w == 0 or w is None:
                 return 0.0
             return -WIN_SCORE + ply
+
+        # Mate-distance pruning: once a forced mate in N plies is found, prune slower lines
+        alpha = max(alpha, -WIN_SCORE + ply)
+        beta = min(beta, WIN_SCORE - ply - 1)
+        if alpha >= beta:
+            return alpha
 
         if depth <= 0:
             return self._quiescence(state, alpha, beta, ply, q_depth=2)

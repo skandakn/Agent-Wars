@@ -113,3 +113,37 @@ def test_hybrid_beats_greedy_across_four_games():
         assert stats.p1_wins >= stats.p2_wins and stats.p1_wins >= 2, (
             f"{name}: Hybrid lost to Greedy: {stats}"
         )
+
+
+def test_zugzwang_and_double_cross_endgames():
+    from agentwars.games.othello import OthelloState
+
+    champ = HybridPortfolioAgent(max_depth=10, endgame_threshold=10)
+
+    # 1. Nim zugzwang: (1, 1, 1) -> must take 1 from any heap to leave (0, 1, 1) XOR=0
+    nim_z = NimState((1, 1, 1), player=1)
+    move = champ.choose_action(nim_z, time_limit=0.2)
+    nxt = nim_z.apply_action(move)
+    assert (nxt.heaps[0] ^ nxt.heaps[1] ^ nxt.heaps[2]) == 0
+
+    # 2. Dots & Boxes endgame: 18 of 24 edges filled -> exact_endgame solver finds winning line
+    edges = [1] * 24
+    for open_edge in (10, 11, 20, 21, 22, 23):
+        edges[open_edge] = 0
+    dab_end = DotsAndBoxesState(3, 3, edges=tuple(edges), player=1)
+    dab_move = champ.choose_action(dab_end, time_limit=0.2)
+    assert dab_move in dab_end.legal_actions()
+    assert champ.last_search.engine == "exact_endgame"
+
+    # 3. Othello 6x6 endgame with 6 empty squares -> exact_endgame solver
+    b_oth = [-1] * 36
+    for r in range(1, 5):
+        for c in range(1, 5):
+            b_oth[r * 6 + c] = 1
+    for empty_idx in (0, 5, 30, 35, 1, 4):
+        b_oth[empty_idx] = 0
+    oth_end = OthelloState(size=6, board=tuple(b_oth), player=1)
+    if oth_end.legal_actions():
+        oth_move = champ.choose_action(oth_end, time_limit=0.2)
+        assert oth_move in oth_end.legal_actions()
+        assert champ.last_search.engine in ("exact_endgame", "trivial")

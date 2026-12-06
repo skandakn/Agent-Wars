@@ -484,3 +484,63 @@ def test_ebf_cpu_load_latency_under_3_55s(tmp_path):
         for b in burners:
             b.join(timeout=1.0)
         runner.close()
+
+
+def test_extreme_time_trouble_never_misses_1ply_win_or_block():
+    from agentwars.core.hybrid import HybridPortfolioAgent
+    from agentwars.games.connect_k import ConnectKState
+
+    champ = HybridPortfolioAgent(max_depth=12)
+
+    # 1. LiveGameState(6, 6, 4) 1-ply win & block at time_limit=0.06s
+    b_win = [0] * 36
+    b_win[0], b_win[1], b_win[2] = 1, 1, 1
+    b_win[6], b_win[7], b_win[8] = -1, -1, -1
+    s_win = LiveGameState(rows=6, cols=6, win_k=4, board=tuple(b_win), player=1, moves_played=6)
+    assert champ.choose_action(s_win, time_limit=0.06) == 3
+
+    b_blk = [0] * 36
+    b_blk[0], b_blk[1] = 1, 1
+    b_blk[6], b_blk[7], b_blk[8] = -1, -1, -1
+    s_blk = LiveGameState(rows=6, cols=6, win_k=4, board=tuple(b_blk), player=1, moves_played=5)
+    assert champ.choose_action(s_blk, time_limit=0.06) == 9
+
+    # 2. ConnectKState(6, 7, 4) 1-ply win & block at time_limit=0.06s
+    c4_win = ConnectKState(6, 7, 4)
+    for m in (0, 6, 1, 6, 2, 6):
+        c4_win = c4_win.apply_action(m)
+    assert champ.choose_action(c4_win, time_limit=0.06) == 3
+
+    c4_blk = ConnectKState(6, 7, 4)
+    for m in (6, 0, 5, 1, 4, 2):
+        c4_blk = c4_blk.apply_action(m)
+    assert champ.choose_action(c4_blk, time_limit=0.06) == 3
+
+
+def test_100_turn_tt_capacity_and_memory_bounds(tmp_path):
+    from agentwars.core.minimax import AlphaBetaAgent
+
+    mem = ExperienceMemory(str(tmp_path / "bounded_mem.json"))
+    agent = AlphaBetaAgent(max_depth=4, tt_capacity=64, memory=mem)
+    rng = random.Random(2026)
+
+    state = LiveGameState(rows=5, cols=5, win_k=4)
+    history = []
+    for turn in range(100):
+        if state.is_terminal():
+            mem.record_game(history, winner=state.winner(), my_player=1)
+            mem.prune_memory(max_entries=30)
+            assert len(mem) <= 30
+            history = []
+            state = LiveGameState(rows=5, cols=5, win_k=4)
+
+        legal = state.legal_actions()
+        act = agent.choose_action(state, valid_actions=legal, time_limit=0.04)
+        assert act in legal
+        assert len(agent._tt) <= 64, f"TT exceeded capacity on turn {turn}: {len(agent._tt)}"
+        history.append((state.state_key(), act, state.current_player()))
+        state = state.apply_action(act)
+        if not state.is_terminal():
+            opp_act = rng.choice(state.legal_actions())
+            history.append((state.state_key(), opp_act, state.current_player()))
+            state = state.apply_action(opp_act)

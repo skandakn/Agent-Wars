@@ -288,6 +288,16 @@ HTML_PAGE = """<!doctype html>
       <div class="board" id="board"></div>
     </div>
   </div>
+  <div class="card">
+    <h3 style="margin:0 0 6px">Live Elo Leaderboard</h3>
+    <div class="status" id="eloStatus">Polling /api/elo...</div>
+    <table>
+      <thead>
+        <tr><th>Rank</th><th>Agent</th><th>Elo</th></tr>
+      </thead>
+      <tbody id="eloBody"></tbody>
+    </table>
+  </div>
 </div>
 
 <script>
@@ -296,6 +306,19 @@ async function refreshStatus() {
   const d = await r.json();
   document.getElementById('memBadge').textContent =
     `Memory: ${d.learned_states} states | ${d.blocked_mistakes} mistakes blocked`;
+}
+
+async function refreshElo() {
+  const r = await fetch('/api/elo');
+  const d = await r.json();
+  const tbody = document.getElementById('eloBody');
+  tbody.innerHTML = '';
+  (d.standings || []).forEach((row, idx) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>#${idx + 1}</td><td>${row.name}</td><td>${row.elo}</td>`;
+    tbody.appendChild(tr);
+  });
+  document.getElementById('eloStatus').textContent = `Total rounds logged: ${d.total_matches || 0}`;
 }
 
 function renderBoard(sample) {
@@ -341,12 +364,14 @@ async function runCompetition() {
       `Completed ${data.game_label} vs ${data.opponent} (${data.rounds.length} rounds).`;
     renderBoard(data.sample);
     await refreshStatus();
+    await refreshElo();
   } finally {
     btn.disabled = false;
   }
 }
 
 refreshStatus();
+refreshElo();
 </script>
 </body>
 </html>

@@ -396,25 +396,75 @@ class LiveGameState(GameState):
         )
 
 
+def _first_present(raw_state: Any, keys: tuple[str, ...], default: Any = None) -> Any:
+    is_dict = isinstance(raw_state, dict)
+    for k in keys:
+        if is_dict:
+            if k in raw_state and raw_state[k] is not None:
+                return raw_state[k]
+        else:
+            val = getattr(raw_state, k, None)
+            if val is not None:
+                return val
+    return default
+
+
 def parse_raw_state(raw_state: Any) -> LiveGameState:
-    """Parse an SDK dict/object into a LiveGameState."""
+    """Parse an SDK dict/object (with common field aliases) into a LiveGameState."""
+    if raw_state is None:
+        raise ValueError("raw_state cannot be None")
     get = raw_state.get if isinstance(raw_state, dict) else lambda k, d=None: getattr(raw_state, k, d)
 
-    raw_board = get("board")
-    if raw_board is None:
-        raise ValueError("raw_state missing 'board'")
+    raw_board = _first_present(raw_state, ("board", "grid", "state", "cells"))
+    if raw_board is None or not isinstance(raw_board, (list, tuple)):
+        raise ValueError("raw_state missing valid 'board'/'grid'/'state'/'cells'")
+    if len(raw_board) == 0:
+        raise ValueError("raw_state board cannot be empty")
 
-    if raw_board and isinstance(raw_board[0], (list, tuple)):
+    if isinstance(raw_board[0], (list, tuple)):
         rows = len(raw_board)
         cols = len(raw_board[0])
-        flat_board = [0 if cell in (0, None, "") else normalize_player(cell) for row in raw_board for cell in row]
+        if rows <= 0 or cols <= 0:
+            raise ValueError(f"Invalid 2D board dimensions: {rows}x{cols}")
+        for row in raw_board:
+            if not isinstance(row, (list, tuple)) or len(row) != cols:
+                raise ValueError("Ragged 2D board dimensions")
+        flat_board = [
+            0 if cell in (0, None, "") else normalize_player(cell)
+            for row in raw_board
+            for cell in row
+        ]
     else:
-        flat_board = [0 if cell in (0, None, "") else normalize_player(cell) for cell in raw_board]
-        rows = get("rows", 3)
-        cols = get("cols", 3)
+        flat_board = [
+            0 if cell in (0, None, "") else normalize_player(cell)
+            for cell in raw_board
+        ]
+        rows_val = _first_present(raw_state, ("rows", "height", "n_rows"))
+        cols_val = _first_present(raw_state, ("cols", "width", "n_cols"))
+        if rows_val is None and cols_val is None:
+            side = int(len(flat_board) ** 0.5)
+            if side * side == len(flat_board) and side > 0:
+                rows, cols = side, side
+            else:
+                rows, cols = 3, 3
+        else:
+            rows = int(rows_val) if rows_val is not None else 3
+            cols = int(cols_val) if cols_val is not None else 3
+        if rows <= 0 or cols <= 0 or len(flat_board) != rows * cols:
+            raise ValueError(
+                f"1D board length {len(flat_board)} does not match {rows}x{cols}"
+            )
 
-    player = normalize_player(get("player", get("current_player", 1)))
-    win_k = get("win_k", min(rows, cols))
+    raw_player = _first_present(
+        raw_state,
+        ("player", "current_player", "currentPlayer", "turn", "active_player", "activePlayer"),
+        1,
+    )
+    player = normalize_player(raw_player)
+    win_k = int(_first_present(raw_state, ("win_k", "winLength", "win_length", "k"), min(rows, cols)))
+    if not (1 <= win_k <= max(rows, cols)):
+        raise ValueError(f"Invalid win_k={win_k} for {rows}x{cols} board")
+
     moves_played = get("moves_played", sum(1 for c in flat_board if c != 0))
     last_move = get("last_move", None)
     consecutive_passes = get("consecutive_passes", 0)

@@ -70,3 +70,57 @@ def test_parse_raw_state_2d_and_1d():
     assert s.current_player() == -1
     assert s.board == (1, 0, -1, 0, 1, 0, 0, 0, 0)
     assert not s.is_terminal()
+
+
+def test_parse_raw_state_aliases_and_strict_validation():
+    # 1. Alias fields: grid, active_player, win_length
+    raw_aliases_2d = {
+        "grid": [
+            ["X", 0, "O"],
+            [0, "X", 0],
+            [0, 0, 0],
+        ],
+        "active_player": "P2",
+        "win_length": 3,
+    }
+    s2 = parse_raw_state(raw_aliases_2d)
+    assert s2.rows == 3 and s2.cols == 3 and s2.win_k == 3
+    assert s2.current_player() == -1
+    assert s2.board == (1, 0, -1, 0, 1, 0, 0, 0, 0)
+
+    # 2. 1D aliases: cells, height, width, turn, k
+    raw_aliases_1d = {
+        "cells": [0] * 16,
+        "height": 4,
+        "width": 4,
+        "turn": "P1",
+        "k": 3,
+    }
+    s1 = parse_raw_state(raw_aliases_1d)
+    assert s1.rows == 4 and s1.cols == 4 and s1.win_k == 3
+    assert s1.current_player() == 1
+
+    # 3. Strict validation rejects ragged 2D boards and 1D length mismatches
+    with pytest.raises(ValueError, match="Ragged"):
+        parse_raw_state({"board": [[1, 0], [0]], "player": 1})
+
+    with pytest.raises(ValueError, match="does not match"):
+        parse_raw_state({"board": [0] * 10, "rows": 3, "cols": 3, "player": 1})
+
+    with pytest.raises(ValueError):
+        parse_raw_state({"board": [], "player": 1})
+
+
+def test_run_live_smoke_all_formats(tmp_path):
+    from scripts.run_live import run_smoke_all_formats
+
+    res = run_smoke_all_formats(
+        time_limit=0.15,
+        memory_path=str(tmp_path / "smoke_mem.json"),
+        match_log_dir=tmp_path / "logs",
+    )
+    assert res["1d_int"] == 2
+    assert res["2d_int"] == 2
+    assert res["tuple"] == (0, 2)
+    assert res["dict"] == {"row": 0, "col": 2}
+    assert res["algebraic"] == "c1"

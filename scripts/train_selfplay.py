@@ -114,12 +114,16 @@ class SymmetryMemoryProxy(ExperienceMemory):
 
 def train(
     game: str = "all",
-    epochs: int = 2,
-    games_per_epoch: int = 8,
-    time_limit: float = 0.08,
+    epochs: int = 4,
+    games_per_epoch: int = 12,
+    time_limit: float = 0.06,
     output_path: str = "agentwars/data/trained_book.json",
 ) -> ExperienceMemory:
-    games_to_run = list(LIVE_SPECS.keys()) if game == "all" else [game]
+    games_to_run = (
+        list(LIVE_SPECS.keys()) + ["connect4"]
+        if game == "all"
+        else [game]
+    )
     root_mem = ExperienceMemory(output_path)
 
     opponents = [
@@ -132,7 +136,10 @@ def train(
     for g_name in games_to_run:
         factory = make_game_factory(g_name)
         rows, cols, _ = LIVE_SPECS.get(g_name, (6, 7, 4))
-        proxy = SymmetryMemoryProxy(output_path, rows=rows, cols=cols)
+        if g_name == "connect4":
+            proxy = ExperienceMemory(output_path, board_shape=(6, 7), action_mode="col")
+        else:
+            proxy = SymmetryMemoryProxy(output_path, rows=rows, cols=cols)
         proxy._table = root_mem._table
         learner = AlphaBetaAgent(name="LearnerAB", max_depth=8, memory=proxy)
 

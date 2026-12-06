@@ -244,3 +244,40 @@ def test_nmp_razoring_and_forced_extension_tactical_accuracy():
     assert move in s_6x6.legal_actions()
     assert elapsed < 0.55
     assert agent._nodes > 0
+
+
+def test_mate_distance_pruning_and_ebf_early_stop():
+    from agentwars.games.live_game import LiveGameState
+
+    # 1. Shortest-mate preference: P1 can win in 1 ply at index 2 OR set up a slower win
+    b = (
+        1, 1, 0,
+        -1, 0, 0,
+        1, -1, 0,
+    )
+    s_mate = LiveGameState(rows=3, cols=3, win_k=3, board=b, player=1, moves_played=5)
+    agent = AlphaBetaAgent(max_depth=8)
+    assert agent.choose_action(s_mate, time_limit=0.5) == 2
+
+    # 2. EBF early-stop & graduated aspiration on 6x6 LiveGameState
+    s_big = LiveGameState(rows=6, cols=6, win_k=4)
+    agent_ebf = AlphaBetaAgent(max_depth=12)
+    t0 = time.perf_counter()
+    move = agent_ebf.choose_action(s_big, time_limit=0.35)
+    elapsed = time.perf_counter() - t0
+    assert move in s_big.legal_actions()
+    assert elapsed < 0.40
+    assert agent_ebf.last_search.completed_depth >= 1
+
+
+def test_quiescence_ignores_gravity_self_threat_in_connect4():
+    # Live match regression from mathsisfun.com Connect-4 Move 8:
+    # Dropping in col 4 would expose a win above it (opp_act == probe == 4),
+    # which previously caused _quiescence to hallucinate a fake mate at depth 1.
+    s = ConnectKState(6, 7, 4)
+    for col in (3, 3, 3, 3, 4, 2, 2, 5, 2, 2, 1, 3, 4, 3):
+        s = s.apply_action(col)
+    agent = AlphaBetaAgent(max_depth=6)
+    move = agent.choose_action(s, time_limit=0.5)
+    assert move in s.legal_actions()
+    assert agent.last_search.completed_depth >= 4

@@ -199,6 +199,45 @@ def run_mock_server(
         runner.close()
 
 
+def run_smoke_all_formats(
+    time_limit: float = 0.25,
+    memory_path: Optional[str] = None,
+    match_log_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Verify CompetitionRunner.play() across 1D, 2D, tuple, dict, and algebraic formats."""
+    log = configure_logging()
+    runner = build_runner(
+        time_limit=time_limit,
+        memory_path=memory_path,
+        match_log_dir=match_log_dir,
+    )
+    results: dict[str, Any] = {}
+    try:
+        runner.reset_match(my_player=1)
+        # Winning move is row 0, col 2 (index 2, "c1")
+        raw_1d = {"cells": [1, 1, 0, -1, -1, 0, 0, 0, 0], "height": 3, "width": 3, "turn": 1, "k": 3}
+        raw_2d = {"grid": [[1, 1, 0], [-1, -1, 0], [0, 0, 0]], "active_player": "P1", "win_length": 3}
+
+        results["1d_int"] = runner.play(raw_1d, valid_actions=[8, 5, 2])
+        results["2d_int"] = runner.play(raw_2d, valid_actions=[7, 6, 2])
+        results["tuple"] = runner.play(raw_2d, valid_actions=[(2, 2), (1, 2), (0, 2)])
+        results["dict"] = runner.play(
+            raw_2d,
+            valid_actions=[{"row": 2, "col": 2}, {"row": 1, "col": 2}, {"row": 0, "col": 2}],
+        )
+        results["algebraic"] = runner.play(raw_2d, valid_actions=["c3", "c2", "c1"])
+
+        assert results["1d_int"] == 2
+        assert results["2d_int"] == 2
+        assert results["tuple"] == (0, 2)
+        assert results["dict"] == {"row": 0, "col": 2}
+        assert results["algebraic"] == "c1"
+        log.info("All-formats smoke passed | results=%r", results)
+        return results
+    finally:
+        runner.close()
+
+
 def run_live() -> None:
     """Connect to the official AgentWars SDK and play live matches."""
     log = configure_logging()
@@ -237,11 +276,18 @@ def main() -> None:
         action="store_true",
         help="Run a full multi-turn local mock-server match and verify JSONL logging",
     )
+    parser.add_argument(
+        "--smoke-all-formats",
+        action="store_true",
+        help="Smoke-test 1D, 2D, (row,col) tuple, dict, and algebraic action formats",
+    )
     args = parser.parse_args()
     if args.dry_run:
         run_dry_run()
     elif args.mock_server:
         run_mock_server()
+    elif args.smoke_all_formats:
+        run_smoke_all_formats()
     else:
         run_live()
 

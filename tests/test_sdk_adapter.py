@@ -302,3 +302,65 @@ def test_watchdog_recovery_after_hard_timeout(tmp_path):
         assert runner.play(raw_state, valid_actions=[3, 4]) == 4
     finally:
         runner.close()
+
+
+def test_end_to_end_tournament_simulation_and_loss_replay(tmp_path):
+    from agentwars.games.live_game import LiveGameState
+    from scripts.run_live import build_runner
+
+    mem_path = str(tmp_path / "tourney_mem.json")
+    log_dir = tmp_path / "tourney_logs"
+
+    runner = build_runner(
+        time_limit=0.12,
+        memory_path=mem_path,
+        book_path=tmp_path / "nonexistent_book.json",
+        match_log_dir=log_dir,
+    )
+    try:
+        # Match 1: play a full 3x3 LiveGameState and finish with a simulated loss
+        runner.reset_match(my_player=1)
+        state = LiveGameState(rows=3, cols=3, win_k=3)
+        while not state.is_terminal():
+            if state.current_player() == 1:
+                raw = {
+                    "rows": 3,
+                    "cols": 3,
+                    "win_k": 3,
+                    "board": list(state.board),
+                    "player": 1,
+                    "moves_played": state.moves_played,
+                }
+                act = runner.play(raw, valid_actions=state.legal_actions())
+            else:
+                act = state.legal_actions()[-1]
+            state = state.apply_action(act)
+
+        runner.finish_match(winner=-1)
+        log_path = runner.last_match_log_path
+        assert log_path is not None and log_path.exists()
+    finally:
+        runner.close()
+
+    # Ingest JSONL match log into a fresh memory file via scripts/replay_losses.py
+    replayed_mem = str(tmp_path / "replayed_tourney.json")
+    ingested = ingest_match_log(log_path, memory_path=replayed_mem)
+    assert ingested >= 1
+
+    # Match 2: fresh runner loads replayed memory and plays cleanly
+    runner2 = build_runner(
+        time_limit=0.12,
+        memory_path=replayed_mem,
+        match_log_dir=log_dir,
+    )
+    try:
+        assert len(runner2.memory) >= 1
+        runner2.reset_match(my_player=1)
+        move = runner2.play(
+            {"rows": 3, "cols": 3, "win_k": 3, "board": [0] * 9, "player": 1},
+            valid_actions=list(range(9)),
+        )
+        assert move in range(9)
+        runner2.finish_match(winner=1)
+    finally:
+        runner2.close()

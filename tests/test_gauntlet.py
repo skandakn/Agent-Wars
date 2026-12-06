@@ -22,3 +22,29 @@ def test_champion_dominates_50_opponents_on_live3(tmp_path):
     )
     assert res["win_rate"] >= 0.75
     assert res["learned_states"] > 0
+
+
+def test_full_suite_gauntlet_elo_and_latency_compliance(tmp_path):
+    from scripts.gauntlet_50 import run_full_suite
+    from scripts.web_arena import HTML_PAGE
+
+    res = run_full_suite(
+        games=("live5", "connect4", "othello", "breakthrough"),
+        rounds=1,
+        games_per_bot=2,
+        time_limit=0.05,
+        memory_path=str(tmp_path / "full_gauntlet.json"),
+        max_opponents=6,
+    )
+    assert set(res["games"].keys()) == {"live5", "connect4", "othello", "breakthrough"}
+    assert res["avg_win_rate"] >= 0.55
+    assert res["avg_elo"] >= 1150.0
+    assert res["compliant_3_55s"] is True
+    assert res["max_ms"] < 3550.0
+
+    for g_stats in res["games"].values():
+        assert g_stats["p99_ms"] >= g_stats["p95_ms"]
+        assert g_stats["compliant_3_55s"] == 1.0
+
+    assert "/api/elo" in HTML_PAGE
+    assert "eloBody" in HTML_PAGE

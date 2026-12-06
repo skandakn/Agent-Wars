@@ -1,11 +1,14 @@
-"""Championship benchmark suite comparing candidate agents across all 7 games."""
+"""Championship benchmark suite and SPSA hyperparameter tuner across all games."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import random
 import sys
-from statistics import mean
 from pathlib import Path
+from statistics import mean
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -14,8 +17,9 @@ if str(REPO_ROOT) not in sys.path:
 from agentwars.arena import run_arena
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
 from agentwars.core.hybrid import HybridPortfolioAgent
-from agentwars.core.metrics import SearchMetrics
 from agentwars.core.mcts import MCTSAgent
+from agentwars.core.metrics import SearchMetrics
+from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
@@ -36,6 +40,126 @@ class MeasuredPortfolioAgent(HybridPortfolioAgent):
         action = super().choose_action(state, valid_actions, time_limit)
         self.search_samples.append(self.last_search)
         return action
+
+
+def _clamp_params(params: dict[str, float]) -> dict[str, Any]:
+    return {
+        "exploration": round(min(2.2, max(0.7, params["exploration"])), 4),
+        "rave_equiv": round(min(600.0, max(100.0, params["rave_equiv"])), 2),
+        "pw_coeff": round(min(3.5, max(1.2, params["pw_coeff"])), 4),
+        "mcts_branch_threshold": int(
+            round(min(48.0, max(16.0, params["mcts_branch_threshold"])))
+        ),
+    }
+
+
+def _evaluate_params(
+    params: dict[str, Any], games_per_eval: int, time_limit: float
+) -> float:
+    mcts = MCTSAgent(
+        name="TunedMCTS",
+        exploration=params["exploration"],
+        rave_equiv=params["rave_equiv"],
+        pw_coeff=params["pw_coeff"],
+        seed=17,
+    )
+    hybrid = HybridPortfolioAgent(
+        name="TunedHybrid",
+        max_depth=8,
+        mcts_branch_threshold=params["mcts_branch_threshold"],
+    )
+    hybrid.mcts = MCTSAgent(
+        name="TunedHybrid-MCTS",
+        exploration=params["exploration"],
+        rave_equiv=params["rave_equiv"],
+        pw_coeff=params["pw_coeff"],
+        memory=hybrid.memory,
+        seed=17,
+    )
+
+    greedy = GreedyHeuristicAgent(name="Greedy")
+    sparring = AlphaBetaAgent(name="SparringAB-6", max_depth=6)
+
+    st_oth = run_arena(
+        lambda: OthelloState(6), mcts, greedy, num_games=games_per_eval, time_limit=time_limit, learn=False
+    )
+    st_live = run_arena(
+        lambda: LiveGameState(5, 5, 4), hybrid, sparring, num_games=games_per_eval, time_limit=time_limit, learn=False
+    )
+    avg_wr = 0.5 * (st_oth.p1_win_rate + st_live.p1_win_rate)
+    latency_pen = 0.0002 * max(st_oth.p1_avg_ms, st_live.p1_avg_ms)
+    return avg_wr - latency_pen
+
+
+def tune_hyperparameters(
+    iterations: int = 4,
+    games_per_eval: int = 4,
+    time_limit: float = 0.06,
+    output_path: str = "data/tuned_params.json",
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Run SPSA hyperparameter tuning for MCTSAgent and HybridPortfolioAgent."""
+    rng = random.Random(seed)
+    theta: dict[str, float] = {
+        "exploration": 1.414,
+        "rave_equiv": 300.0,
+        "pw_coeff": 2.0,
+        "mcts_branch_threshold": 36.0,
+    }
+    scales: dict[str, float] = {
+        "exploration": 0.25,
+        "rave_equiv": 80.0,
+        "pw_coeff": 0.4,
+        "mcts_branch_threshold": 6.0,
+    }
+
+    best_params = _clamp_params(theta)
+    best_score = _evaluate_params(best_params, games_per_eval, time_limit)
+    history: list[dict[str, Any]] = [
+        {"iteration": 0, "params": best_params, "score": round(best_score, 4)}
+    ]
+
+    for it in range(1, iterations + 1):
+        c_k = 1.0 / (it ** 0.25)
+        a_k = 0.5 / (it ** 0.6)
+        delta = {k: rng.choice((-1.0, 1.0)) for k in theta}
+
+        plus_raw = {k: theta[k] + c_k * scales[k] * delta[k] for k in theta}
+        minus_raw = {k: theta[k] - c_k * scales[k] * delta[k] for k in theta}
+        plus_p = _clamp_params(plus_raw)
+        minus_p = _clamp_params(minus_raw)
+
+        score_plus = _evaluate_params(plus_p, games_per_eval, time_limit)
+        score_minus = _evaluate_params(minus_p, games_per_eval, time_limit)
+
+        for p, s in ((plus_p, score_plus), (minus_p, score_minus)):
+            if s > best_score:
+                best_score = s
+                best_params = p
+
+        grad_diff = score_plus - score_minus
+        for k in theta:
+            theta[k] += a_k * scales[k] * grad_diff / (2.0 * c_k * delta[k])
+        theta = {k: float(v) for k, v in _clamp_params(theta).items()}
+
+        cand_p = _clamp_params(theta)
+        cand_s = _evaluate_params(cand_p, games_per_eval, time_limit)
+        if cand_s > best_score:
+            best_score = cand_s
+            best_params = cand_p
+        history.append(
+            {"iteration": it, "params": best_params, "score": round(best_score, 4)}
+        )
+
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    result = {
+        "best_params": best_params,
+        "best_score": round(best_score, 4),
+        "history": history,
+    }
+    out_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
 
 
 def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
@@ -82,8 +206,20 @@ def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AgentWars 7-game benchmark suite")
+    parser = argparse.ArgumentParser(description="AgentWars benchmark & SPSA tuner")
     parser.add_argument("--time-limit", type=float, default=0.15)
     parser.add_argument("--games", type=int, default=6)
+    parser.add_argument("--tune", action="store_true", help="Run SPSA parameter tuner")
+    parser.add_argument("--tune-iters", type=int, default=4)
+    parser.add_argument("--tune-out", default="data/tuned_params.json")
     args = parser.parse_args()
-    run_benchmark(time_limit=args.time_limit, games=args.games)
+    if args.tune:
+        res = tune_hyperparameters(
+            iterations=args.tune_iters,
+            games_per_eval=args.games,
+            time_limit=args.time_limit,
+            output_path=args.tune_out,
+        )
+        print("Tuned best_params:", res["best_params"], "score:", res["best_score"])
+    else:
+        run_benchmark(time_limit=args.time_limit, games=args.games)

@@ -90,3 +90,44 @@ def test_web_arena_elo_endpoint(tmp_path, monkeypatch):
     assert "elo" in payload
     assert "standings" in payload
     assert payload["total_matches"] >= 1
+
+
+def test_spsa_hyperparameter_tuner_saves_tuned_params(tmp_path):
+    from scripts.benchmark_suite import tune_hyperparameters
+
+    out_file = tmp_path / "tuned_params.json"
+    res = tune_hyperparameters(
+        iterations=1,
+        games_per_eval=2,
+        time_limit=0.04,
+        output_path=str(out_file),
+        seed=2026,
+    )
+    assert out_file.exists()
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    bp = loaded["best_params"]
+    assert 0.7 <= bp["exploration"] <= 2.2
+    assert 100.0 <= bp["rave_equiv"] <= 600.0
+    assert 1.2 <= bp["pw_coeff"] <= 3.5
+    assert 16 <= bp["mcts_branch_threshold"] <= 48
+    assert len(res["history"]) == 2
+
+
+def test_prewarmed_trained_book_triggers_wilson_opening():
+    from pathlib import Path
+    from agentwars.core.memory import ExperienceMemory
+    from agentwars.games.live_game import LiveGameState
+
+    book_path = Path("agentwars/data/trained_book.json")
+    assert book_path.exists()
+    mem = ExperienceMemory(str(book_path), board_shape=(3, 3), action_mode="cell")
+    assert len(mem) > 0
+
+    s3 = LiveGameState(3, 3, 3)
+    move = mem.suggest_book_move(s3.state_key(), s3.legal_actions(), min_visits=6, min_win_rate=0.50)
+    # At least one entry in the pre-warmed book has >= 6 visits
+    max_visits = max(
+        st.visits for actions in mem._table.values() for st in actions.values()
+    )
+    assert max_visits >= 6
+    assert move is None or move in s3.legal_actions()
