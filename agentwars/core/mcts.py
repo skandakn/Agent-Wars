@@ -133,10 +133,37 @@ class MCTSAgent(BaseAgent):
 
         root = _MCTSNode(state=state)
 
-        # Filter out known fatal mistakes if safe alternatives exist
+        # 1. Filter out known fatal mistakes if safe alternatives exist
         safe = [a for a in root.untried_actions if not self.memory.is_known_mistake(root_key, a)]
         if safe:
             root.untried_actions = safe
+
+        # 2. Root forced-defense filter: eliminate moves allowing immediate 1-ply opponent win
+        if len(root.untried_actions) > 1:
+            non_losing = []
+            for act in root.untried_actions:
+                if time.perf_counter() >= deadline:
+                    break
+                nxt = state.apply_action(act)
+                if nxt.is_terminal() or nxt.current_player() == root_player:
+                    non_losing.append(act)
+                    continue
+                opp = nxt.current_player()
+                opp_wins = False
+                for opp_act in nxt.order_actions(nxt.legal_actions()):
+                    if time.perf_counter() >= deadline:
+                        break
+                    after = nxt.apply_action(opp_act)
+                    if after.is_terminal() and after.winner() == opp:
+                        opp_wins = True
+                        break
+                if not opp_wins:
+                    non_losing.append(act)
+            if non_losing:
+                root.untried_actions = non_losing
+                if len(root.untried_actions) == 1:
+                    self._record_search(started, iterations)
+                    return root.untried_actions[0]
 
         while time.perf_counter() < deadline:
             iterations += 1
@@ -209,10 +236,10 @@ class MCTSAgent(BaseAgent):
             self._record_search(started, iterations)
             return actions[0]
 
-        # Select most visited child (with ExperienceMemory tie-breaker)
+        # Select most visited child (with gentle ExperienceMemory tie-breaker)
         best_child = max(
             root.children,
-            key=lambda c: c.visits + self.memory.get_bias(root_key, c.action) * 0.5,
+            key=lambda c: c.visits + self.memory.get_bias(root_key, c.action) * 0.01,
         )
         self._record_search(started, iterations)
         return best_child.action

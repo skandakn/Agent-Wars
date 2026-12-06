@@ -155,6 +155,18 @@ class ConnectKState(GameState):
     def winner(self) -> Optional[int]:
         return self._compute_winner()
 
+    def has_immediate_winning_move(self, player: int) -> bool:
+        """Fast O(cols) check for whether `player` has an immediate playable win."""
+        rows, cols = self.rows, self.cols
+        for c in range(cols):
+            h = self.heights[c]
+            if h >= rows:
+                continue
+            r = rows - 1 - h
+            if self._check_from(r, c, player):
+                return True
+        return False
+
     def evaluate(self, player: int) -> float:
         w = self._compute_winner()
         if w is not None:
@@ -172,28 +184,54 @@ class ConnectKState(GameState):
         for r in range(rows):
             cell = b[r * cols + center_col]
             if cell == player:
-                score += 4.0
+                score += 4.5
             elif cell == opp:
-                score -= 4.0
+                score -= 4.5
 
         own_threats = opp_threats = 0
+        own_playable = opp_playable = 0
+        own_parity = opp_parity = 0
+        heights = self.heights
+
         for win in self._windows:
             my_cnt = opp_cnt = 0
+            empty_idx = -1
             for idx in win:
                 cell = b[idx]
                 if cell == player:
                     my_cnt += 1
                 elif cell == opp:
                     opp_cnt += 1
+                else:
+                    empty_idx = idx
             if my_cnt > 0 and opp_cnt == 0:
+                diag_mult = 1.15 if abs(win[1] - win[0]) in (cols - 1, cols + 1) else 1.0
                 if my_cnt == k - 1:
                     own_threats += 1
-                score += 10.0 ** (my_cnt - 1)
+                    er, ec = divmod(empty_idx, cols)
+                    if rows - 1 - heights[ec] == er:
+                        own_playable += 1
+                    elif rows % 2 == 0:
+                        # Classic Connect-4 row parity: P1 favors bottom-up even indices (0,2,4), P2 favors odd (1,3,5)
+                        r_bottom = rows - 1 - er
+                        if (player == 1 and r_bottom % 2 == 0) or (player == -1 and r_bottom % 2 == 1):
+                            own_parity += 1
+                score += (10.0 ** (my_cnt - 1)) * diag_mult
             elif opp_cnt > 0 and my_cnt == 0:
+                diag_mult = 1.15 if abs(win[1] - win[0]) in (cols - 1, cols + 1) else 1.0
                 if opp_cnt == k - 1:
                     opp_threats += 1
-                score -= (10.0 ** (opp_cnt - 1)) * 1.15
+                    er, ec = divmod(empty_idx, cols)
+                    if rows - 1 - heights[ec] == er:
+                        opp_playable += 1
+                    elif rows % 2 == 0:
+                        r_bottom = rows - 1 - er
+                        if (opp == 1 and r_bottom % 2 == 0) or (opp == -1 and r_bottom % 2 == 1):
+                            opp_parity += 1
+                score -= (10.0 ** (opp_cnt - 1)) * 1.15 * diag_mult
 
+        score += own_playable * 65.0 - opp_playable * 80.0
+        score += own_parity * 24.0 - opp_parity * 28.0
         if own_threats >= 2:
             score += 400.0
         if opp_threats >= 2:

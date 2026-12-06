@@ -104,3 +104,17 @@ def test_mcts_rave_and_progressive_widening_on_gomoku9_and_breakthrough():
         lambda: LiveGameState(9, 9, 5), mcts, rnd, num_games=2, time_limit=0.25
     )
     assert stats_g9.p1_wins == 2, f"Expected MCTS+RAVE to win 2/2 on Gomoku 9x9: {stats_g9}"
+
+
+def test_mcts_blocks_immediate_opponent_win_at_root():
+    from agentwars.games.grid_k import GridKState
+
+    # Opponent (-1) threatens immediate win at cell 5; player 1 must block at 5
+    board = (
+        1, 0, 0,
+        -1, -1, 0,
+        1, 0, 0,
+    )
+    state = GridKState(3, 3, 3, board=board, player=1, moves_played=4)
+    mcts = MCTSAgent(seed=42)
+    assert mcts.choose_action(state, time_limit=0.08) == 5

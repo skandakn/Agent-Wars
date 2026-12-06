@@ -272,3 +272,51 @@ class OpponentTracker:
         if strength in ("random", "greedy"):
             return "sharp"
         return "solid"
+
+
+def build_elite_50_opponents() -> list[BaseAgent]:
+    """Return 50 much stronger competitive opponents (no weak random fillers)."""
+    opps: list[BaseAgent] = []
+
+    # 1. Deep Alpha-Beta Masters (10)
+    for idx, (d, cap) in enumerate(
+        [(3, 50_000), (4, 50_000), (4, 150_000), (5, 80_000), (5, 200_000),
+         (6, 100_000), (6, 200_000), (7, 150_000), (7, 250_000), (8, 250_000)], 1
+    ):
+        opps.append(AlphaBetaAgent(name=f"EliteAB-D{d}-V{idx}", max_depth=d, tt_capacity=cap))
+
+    # 2. Tactical MCTS Specialists (10)
+    for idx, (exp, rdepth) in enumerate(
+        [(0.3, 30), (0.6, 40), (0.9, 50), (1.2, 45), (1.414, 60),
+         (1.6, 50), (1.8, 40), (2.0, 60), (2.4, 35), (1.0, 80)], 1
+    ):
+        opps.append(MCTSAgent(name=f"EliteMCTS-{idx}", exploration=exp, rollout_depth=rdepth, seed=700 + idx))
+
+    # 3. Hybrid Portfolio Challengers (10)
+    for idx, (thresh, d) in enumerate(
+        [(8, 4), (12, 5), (16, 5), (20, 6), (25, 6),
+         (30, 6), (36, 7), (42, 7), (50, 7), (60, 8)], 1
+    ):
+        opps.append(HybridPortfolioAgent(name=f"EliteHybrid-{idx}-D{d}", max_depth=d, mcts_branch_threshold=thresh))
+
+    # 4. Opening-Trap AlphaBeta Attackers (10)
+    for idx in range(1, 11):
+        depth = 4 + (idx % 3)
+        opps.append(
+            OpeningVariedAlphaBeta(
+                name=f"EliteTrap-D{depth}-{idx}",
+                max_depth=depth,
+                seed=800 + idx,
+                random_plies=1 + (idx % 2),
+            )
+        )
+
+    # 5. Fast Multi-Ply & Flat-MC Tacticians (10)
+    opps.append(GreedyHeuristicAgent(name="EliteGreedy-1Ply"))
+    for idx, eps in enumerate((0.02, 0.05, 0.08), 1):
+        opps.append(EpsilonGreedyAgent(name=f"EliteGreedyNoise-{idx}", eps=eps, seed=900 + idx))
+    for idx, rollouts in enumerate((12, 16, 20, 24, 30, 36), 1):
+        opps.append(FlatMonteCarloAgent(name=f"EliteFlatMC-{rollouts}", rollouts_per_move=rollouts, seed=950 + idx))
+
+    assert len(opps) == 50, f"Expected 50 elite opponents, got {len(opps)}"
+    return opps

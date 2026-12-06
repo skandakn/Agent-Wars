@@ -11,6 +11,7 @@ from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.grid_k import GridKState
+from agentwars.games.live_game import LiveGameState
 
 
 def test_immediate_win_and_block_tictactoe():
@@ -33,6 +34,44 @@ def test_immediate_win_and_block_tictactoe():
     )
     s_block = GridKState(3, 3, 3, board=block_board, player=1, moves_played=4)
     assert agent.choose_action(s_block, time_limit=1.0) == 5
+
+
+def test_quiescence_searches_the_only_real_immediate_threat_block():
+    agent = AlphaBetaAgent(max_depth=1)
+    state = LiveGameState(
+        rows=3,
+        cols=3,
+        win_k=3,
+        board=(-1, -1, 0, 1, 0, 0, 0, 0, 0),
+        player=1,
+        moves_played=3,
+    )
+    agent._deadline = time.perf_counter() + 1.0
+
+    score = agent._quiescence(state, float("-inf"), float("inf"), ply=0, q_depth=0)
+
+    blocked = state.apply_action(2)
+    expected = -agent._quiescence(
+        blocked, float("-inf"), float("inf"), ply=1, q_depth=-1
+    )
+    assert score == expected
+
+
+def test_quiescence_recognizes_unblockable_double_threat_as_forced_loss():
+    agent = AlphaBetaAgent(max_depth=1)
+    state = LiveGameState(
+        rows=3,
+        cols=3,
+        win_k=3,
+        board=(-1, -1, 0, -1, -1, 0, 1, 0, 0),
+        player=1,
+        moves_played=5,
+    )
+    agent._deadline = time.perf_counter() + 1.0
+
+    score = agent._quiescence(state, float("-inf"), float("inf"), ply=0, q_depth=0)
+
+    assert score == -1_000_000.0 + 2
 
 
 def test_alphabeta_never_exceeds_time_limit():
@@ -281,3 +320,22 @@ def test_quiescence_ignores_gravity_self_threat_in_connect4():
     move = agent.choose_action(s, time_limit=0.5)
     assert move in s.legal_actions()
     assert agent.last_search.completed_depth >= 4
+
+
+def test_alphabeta_uses_symmetric_memory_bias_on_rotated_state():
+    from agentwars.games.live_game import LiveGameState
+
+    mem = ExperienceMemory(board_shape=(3, 3), action_mode="cell")
+    # Record 2 losses playing cell 2 on state with player 1 at cell 0
+    s_orig = LiveGameState(3, 3, 3).apply_action(0)  # now -1 to move
+    for _ in range(2):
+        mem.record_game([(s_orig.state_key(), 2, -1)], winner=1, my_player=-1)
+
+    # Rotate 180 deg: player 1 at cell 8, cell 6 corresponds to cell 2!
+    s_rot = LiveGameState(3, 3, 3).apply_action(8)
+    assert mem.is_known_mistake(s_rot.state_key(), 6)
+
+    ab = AlphaBetaAgent(max_depth=2, memory=mem)
+    chosen = ab.choose_action(s_rot, time_limit=0.2)
+    assert chosen != 6
+    assert ab._root_biases, "Expected canonicalized root biases to populate for symmetric state"

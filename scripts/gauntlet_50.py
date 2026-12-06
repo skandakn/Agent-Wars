@@ -14,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from agentwars.arena import play_match
 from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.memory import ExperienceMemory
-from agentwars.core.opponents import build_50_opponents
+from agentwars.core.opponents import build_50_opponents, build_elite_50_opponents
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
@@ -23,11 +23,25 @@ from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
+ALL_GAMES = (
+    "live3",
+    "live5",
+    "gomoku9",
+    "connect4",
+    "connect7",
+    "othello",
+    "breakthrough",
+    "dotsboxes",
+    "mancala",
+    "nim",
+)
+
 
 def make_factory(game: str):
     factories = {
         "live3": lambda: LiveGameState(3, 3, 3),
         "live5": lambda: LiveGameState(5, 5, 4),
+        "gomoku9": lambda: LiveGameState(9, 9, 5),
         "connect4": lambda: ConnectKState(6, 7, 4),
         "connect7": lambda: ConnectKState(7, 9, 5),
         "othello": lambda: OthelloState(6),
@@ -62,11 +76,14 @@ def run_gauntlet(
     time_limit: float = 0.08,
     memory_path: str = "data/live_memory.json",
     max_opponents: int = 50,
+    elite: bool = False,
 ) -> dict[str, float]:
     factory = make_factory(game)
     mem = ExperienceMemory(memory_path)
     champion = HybridPortfolioAgent(name="HybridChampion", max_depth=16, memory=mem)
-    opponents = build_50_opponents()[:max_opponents]
+    pool = build_elite_50_opponents() if elite else build_50_opponents()
+    opponents = pool[:max_opponents]
+    tier = "ELITE-50" if elite else f"{len(opponents)}-BOT"
 
     champ_elo = 1200.0
     opp_elos = {opp.name: 1200.0 for opp in opponents}
@@ -118,7 +135,7 @@ def run_gauntlet(
         p99_ms = _percentile(champ_latencies, 0.99)
         max_lat = max(champ_latencies) if champ_latencies else 0.0
         print(
-            f"Gauntlet Round {rnd}/{rounds} [{game} vs {len(opponents)} bots, {total_games} games]: "
+            f"{tier} Round {rnd}/{rounds} [{game}, {total_games} games]: "
             f"W={tot_w} D={tot_d} L={tot_l} | WinRate={last_wr:.1%} | Elo={champ_elo:.1f} | "
             f"avg={mean_ms:.2f}ms p95={p95_ms:.2f}ms p99={p99_ms:.2f}ms max={max_lat:.2f}ms | "
             f"mem_states={len(mem)}"
@@ -174,13 +191,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--game",
         default="connect4",
-        choices=["live3", "live5", "connect4", "connect7", "othello", "breakthrough", "dotsboxes", "mancala", "nim"],
+        choices=list(ALL_GAMES) + ["all"],
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--games-per-bot", type=int, default=2)
     parser.add_argument("--time-limit", type=float, default=0.08)
     parser.add_argument("--memory", default="data/live_memory.json")
     parser.add_argument("--max-opponents", type=int, default=50)
+    parser.add_argument("--elite", action="store_true", help="Use 50 Elite opponents")
     parser.add_argument("--full-suite", action="store_true", help="Run across live5, connect4, othello, breakthrough")
     args = parser.parse_args()
     if args.full_suite:
@@ -192,11 +210,14 @@ if __name__ == "__main__":
             max_opponents=args.max_opponents,
         )
     else:
-        run_gauntlet(
-            game=args.game,
-            rounds=args.rounds,
-            games_per_bot=args.games_per_bot,
-            time_limit=args.time_limit,
-            memory_path=args.memory,
-            max_opponents=args.max_opponents,
-        )
+        targets = ALL_GAMES if args.game == "all" else (args.game,)
+        for g in targets:
+            run_gauntlet(
+                game=g,
+                rounds=args.rounds,
+                games_per_bot=args.games_per_bot,
+                time_limit=args.time_limit,
+                memory_path=args.memory,
+                max_opponents=args.max_opponents,
+                elite=args.elite,
+            )

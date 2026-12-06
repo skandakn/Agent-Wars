@@ -175,7 +175,21 @@ class LiveGameState(GameState):
         return self._zobrist_hash
 
     def state_key(self) -> Hashable:
-        return (self.board, self._player, self.consecutive_passes)
+        # The bitboards encode every cell while avoiding a full board-tuple
+        # hash at each transposition-table lookup. Keep the 9-field key layout
+        # used by memory symmetry handling, but omit last_move: it does not
+        # change the position's semantics and would split equivalent positions.
+        return (
+            self.rows,
+            self.cols,
+            self.win_k,
+            self._plus_bits,
+            self._minus_bits,
+            self._player,
+            self.moves_played,
+            None,
+            self.consecutive_passes,
+        )
 
     def current_player(self) -> int:
         return self._player

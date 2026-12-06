@@ -138,12 +138,31 @@ class BreakthroughState(GameState):
         for idx, cell in enumerate(b):
             if cell == 0:
                 continue
-            r = idx // cols
+            r, c = divmod(idx, cols)
             adv = r if cell == 1 else (rows - 1 - r)
             # Material + exponential advancement danger bonus
             val = 30.0 + adv * adv * 3.5
             if adv == rows - 2:
-                val += 60.0  # One step away from promotion win
+                val += 75.0  # One step away from promotion win
+            elif adv == 0:
+                val += 8.0  # Home-rank guard defends against opponent breakthroughs
+
+            # Check if pawn is passed/unblocked on the three forward files
+            opp = -cell
+            step = 1 if cell == 1 else -1
+            blocked = False
+            rr = r + step
+            while 0 <= rr < rows:
+                for cc in (c - 1, c, c + 1):
+                    if 0 <= cc < cols and b[rr * cols + cc] == opp:
+                        blocked = True
+                        break
+                if blocked:
+                    break
+                rr += step
+            if not blocked:
+                val += 45.0 + adv * 6.0
+
             if cell == player:
                 score += val
             else:

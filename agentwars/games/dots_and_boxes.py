@@ -136,10 +136,27 @@ class DotsAndBoxesState(GameState):
         p1, p2 = self.scores
         diff = (p1 - p2) if player == 1 else (p2 - p1)
         three_sided = 0
+        two_sided = 0
         for box in self._boxes:
-            if sum(1 for e in box if self.edges[e] != 0) == 3:
+            drawn = sum(1 for e in box if self.edges[e] != 0)
+            if drawn == 3:
                 three_sided += 1
+            elif drawn == 2:
+                two_sided += 1
 
-        # Active player immediately captures open 3-sided boxes
+        # Active player immediately captures open 3-sided boxes; having to break
+        # into 2-sided chains with zero 3-sided boxes is a subtle disadvantage.
         tempo = three_sided if self._player == player else -three_sided
-        return diff * 40.0 + tempo * 25.0
+        chain_penalty = 0.0
+        if three_sided == 0 and two_sided > 0:
+            safe_left = sum(
+                1 for idx, v in enumerate(self.edges)
+                if v == 0 and all(
+                    idx not in box or sum(1 for e in box if self.edges[e] != 0) <= 1
+                    for box in self._boxes
+                )
+            )
+            if safe_left == 0:
+                chain_penalty = -10.0 if self._player == player else 10.0
+
+        return diff * 40.0 + tempo * 25.0 + chain_penalty

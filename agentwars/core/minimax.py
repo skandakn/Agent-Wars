@@ -50,6 +50,7 @@ class AlphaBetaAgent(BaseAgent):
         self._nodes = 0
         self._deadline = 0.0
         self._root_player = 1
+        self._root_biases: dict[str, float] = {}
         self.last_search = SearchMetrics(engine="alpha-beta")
 
     def _record_search(self, started: float, completed_depth: int) -> None:
@@ -78,7 +79,11 @@ class AlphaBetaAgent(BaseAgent):
             self._record_search(start, completed_depth)
             return actions[0]
 
-        safety_buffer = min(0.15, max(0.05, time_limit * 0.05))
+        safety_buffer = (
+            min(0.15, max(0.05, time_limit * 0.05))
+            if time_limit >= 0.5
+            else max(0.012, time_limit * 0.15)
+        )
         budget = max(0.0, time_limit - safety_buffer)
         self._deadline = start + budget
         self._root_player = state.current_player()
@@ -96,11 +101,40 @@ class AlphaBetaAgent(BaseAgent):
                 self._record_search(start, completed_depth)
                 return act
 
-        # 2. Avoid known repeated mistakes when safe alternatives are available.
-        safe_actions = [
-            a for a in ordered if not self.memory.is_known_mistake(root_key, a)
-        ]
-        candidate_actions = safe_actions if safe_actions else ordered
+        # 2. Avoid known repeated mistakes when safe alternatives are available
+        #    (canonicalized when ExperienceMemory uses symmetry folding).
+        self._root_biases = {}
+        if self.memory._table:
+            batch = (
+                getattr(self.memory.symmetry_fn, "canonicalize_many", None)
+                if self.memory.symmetry_fn
+                else None
+            )
+            if batch is not None:
+                c_key0, c_actions = batch(root_key, ordered)
+                mem_table = self.memory._table.get(self.memory._k(c_key0))
+            else:
+                c_key0, _ = self.memory.canonicalize(root_key, ordered[0])
+                c_actions = [
+                    self.memory.canonicalize(root_key, a)[1] for a in ordered
+                ]
+                mem_table = self.memory._table.get(self.memory._k(c_key0))
+
+            if mem_table:
+                safe_actions = []
+                for a, c_act in zip(ordered, c_actions):
+                    st = mem_table.get(self.memory._a(c_act))
+                    if st is not None:
+                        self._root_biases[self.memory._a(a)] = st.score_bias()
+                    if not self.memory.is_known_mistake(root_key, a):
+                        safe_actions.append(a)
+                candidate_actions = safe_actions if safe_actions else ordered
+            else:
+                safe_actions = ordered
+                candidate_actions = ordered
+        else:
+            safe_actions = ordered
+            candidate_actions = ordered
 
         # 3. Root forced-defense filter: eliminate moves that allow opponent
         #    an immediate 1-ply win on the very next turn (when safe moves exist).
@@ -133,13 +167,10 @@ class AlphaBetaAgent(BaseAgent):
                 if not opp_wins:
                     non_losing.append(act)
 
-        search_actions = non_losing if non_losing else (
-            ordered if safe_actions else candidate_actions
-        )
+        search_actions = non_losing if non_losing else candidate_actions
         if len(search_actions) == 1:
             self._record_search(start, completed_depth)
             return search_actions[0]
-
         # Instant <1ms Wilson-bounded opening book lookup when tactically safe
         book_move = self.memory.suggest_book_move(root_key, search_actions)
         if book_move is not None:
@@ -147,11 +178,12 @@ class AlphaBetaAgent(BaseAgent):
             return book_move
 
         # Prioritize proven winning opening moves from ExperienceMemory
-        search_actions = sorted(
-            search_actions,
-            key=lambda a: self.memory.get_bias(root_key, a),
-            reverse=True,
-        )
+        if self._root_biases:
+            search_actions = sorted(
+                search_actions,
+                key=lambda a: self.memory.get_bias(root_key, a),
+                reverse=True,
+            )
 
         best_action = search_actions[0]
         best_score = -math.inf
@@ -218,7 +250,9 @@ class AlphaBetaAgent(BaseAgent):
                     search_actions = [best_action] + [
                         a for a in search_actions if a != best_action
                     ]
-                # Stop early if a forced win is found
+                # Stop early when a forced win is found. The deadline guard in
+                # _check_time preserves the last completed iteration while using
+                # the full available budget for stronger play.
                 if best_score >= WIN_SCORE - 1000:
                     break
             except _SearchTimeout:
@@ -291,7 +325,6 @@ class AlphaBetaAgent(BaseAgent):
         stand_pat = state.evaluate(player)
         if q_depth <= 0:
             return stand_pat
-
         actions = state.order_actions(state.legal_actions())
         if not actions:
             return stand_pat
@@ -303,49 +336,51 @@ class AlphaBetaAgent(BaseAgent):
             if nxt.is_terminal() and nxt.winner() == player:
                 return WIN_SCORE - (ply + 1)
 
-        if stand_pat >= beta:
-            return stand_pat
-
-        # 2. Detect opponent 1-ply winning threats and extend on forced blocking moves
-        threat_moves: list[Any] = []
-        seen_threats: set[Any] = set()
-        for probe in actions[:2]:
-            self._check_time()
-            nxt = state.apply_action(probe)
-            if nxt.is_terminal() or nxt.current_player() == player:
-                continue
-            opp = nxt.current_player()
-            for opp_act in nxt.order_actions(nxt.legal_actions()):
+        # A threatened position is not quiet: never accept stand-pat or a
+        # beta cutoff until we have searched every move that actually removes
+        # the opponent's immediate win.  Earlier code inferred a block from
+        # the opponent's winning action after probing only the first two
+        # ordered moves; that can miss multi-threat defenses and is wrong for
+        # games where actions do not map directly between players.
+        threat_probe = getattr(state, "has_immediate_winning_move", None)
+        if callable(threat_probe) and threat_probe(-player):
+            defenses: list[Any] = []
+            for act in actions:
                 self._check_time()
-                # In gravity-drop games (Connect-K), probe == opp_act means our own
-                # probe created the threat above itself — not a pre-existing threat.
-                if opp_act == probe:
+                nxt = state.apply_action(act)
+                if nxt.is_terminal():
+                    if nxt.winner() != -player:
+                        defenses.append(act)
                     continue
-                after_opp = nxt.apply_action(opp_act)
-                if after_opp.is_terminal() and after_opp.winner() == opp:
-                    if opp_act in actions and opp_act not in seen_threats:
-                        seen_threats.add(opp_act)
-                        threat_moves.append(opp_act)
+                if nxt.current_player() == player:
+                    defenses.append(act)
+                    continue
+                next_threat_probe = getattr(nxt, "has_immediate_winning_move", None)
+                if not callable(next_threat_probe) or not next_threat_probe(nxt.current_player()):
+                    defenses.append(act)
+
+            if not defenses:
+                return -WIN_SCORE + ply + 2
+
+            best_val = -math.inf
+            for act in defenses:
+                self._check_time()
+                nxt = state.apply_action(act)
+                if nxt.current_player() == player:
+                    val = self._quiescence(nxt, alpha, beta, ply + 1, q_depth - 1)
+                else:
+                    val = -self._quiescence(nxt, -beta, -alpha, ply + 1, q_depth - 1)
+                if val > best_val:
+                    best_val = val
+                if val > alpha:
+                    alpha = val
+                if alpha >= beta:
                     break
+            return best_val
 
-        if not threat_moves:
-            return stand_pat
-
-        best_val = -math.inf
-        for block_act in threat_moves:
-            self._check_time()
-            nxt = state.apply_action(block_act)
-            if nxt.current_player() == player:
-                val = self._quiescence(nxt, alpha, beta, ply + 1, q_depth - 1)
-            else:
-                val = -self._quiescence(nxt, -beta, -alpha, ply + 1, q_depth - 1)
-            if val > best_val:
-                best_val = val
-            if val > alpha:
-                alpha = val
-            if alpha >= beta:
-                break
-        return best_val
+        # No forcing tactical continuation was found, so the position is
+        # quiet and stand-pat is the quiescence value.
+        return stand_pat
 
     def _search_root(
         self,
@@ -385,8 +420,8 @@ class AlphaBetaAgent(BaseAgent):
                     val = -self._negamax(nxt, depth - 1, -beta, -alpha, 1)
 
             # Pure tie-breaker bias only inside valid window (never overrides real eval delta)
-            if alpha_orig < val < beta_orig:
-                val += self.memory.get_bias(root_key, act) * 0.0001
+            if self._root_biases and alpha_orig < val < beta_orig:
+                val += self._root_biases.get(repr(act), 0.0) * 0.0001
 
             if val > best_val:
                 best_val = val
@@ -437,7 +472,15 @@ class AlphaBetaAgent(BaseAgent):
             return alpha
 
         if depth <= 0:
+            if (self._deadline - time.perf_counter()) < 0.03:
+                return state.evaluate(player)
             return self._quiescence(state, alpha, beta, ply, q_depth=2)
+
+        # Mate-distance pruning: never search beyond an already-found shorter mate
+        alpha = max(alpha, -WIN_SCORE + ply)
+        beta = min(beta, WIN_SCORE - ply - 1)
+        if alpha >= beta:
+            return alpha
 
         alpha_orig = alpha
         beta_orig = beta
@@ -611,7 +654,11 @@ class AlphaBetaAgent(BaseAgent):
             remaining.sort(
                 key=lambda action: history.get(repr(action), 0), reverse=True
             )
-        return tt_moves + killer_moves + counter_moves + remaining
+        combined = tt_moves + killer_moves + counter_moves + remaining
+        # Progressive move-beam cap on giant branching internal nodes (e.g. 9x9 Gomoku)
+        if ply > 0 and len(combined) > 26:
+            return combined[:22]
+        return combined
 
     def _record_killer(self, ply: int, action: Any) -> None:
         slots = self._killers.setdefault(ply, [])

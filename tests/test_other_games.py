@@ -147,3 +147,26 @@ def test_zugzwang_and_double_cross_endgames():
         oth_move = champ.choose_action(oth_end, time_limit=0.2)
         assert oth_move in oth_end.legal_actions()
         assert champ.last_search.engine in ("exact_endgame", "trivial")
+
+
+def test_connect4_diagonal_threat_block_regression():
+    # Diagonal threat across cols 3..6: opponent (-1) at (5,3), (4,4), (3,5) and support under (2,6)
+    s = ConnectKState(6, 7, 4)
+    # Build playable diagonal threat at col 6 row 2 by filling cols 3..6 cleanly
+    moves = [
+        (3, -1), (4, 1), (4, -1),
+        (5, 1), (5, 1), (5, -1),
+        (6, 1), (6, 1), (6, 1),
+    ]
+    b = [0] * 42
+    heights = [0] * 7
+    for col, p in moves:
+        r = 5 - heights[col]
+        b[r * 7 + col] = p
+        heights[col] += 1
+    state = ConnectKState(
+        6, 7, 4, board=tuple(b), heights=tuple(heights), player=1, moves_played=len(moves)
+    )
+    ab = AlphaBetaAgent(max_depth=6)
+    # Opponent threatens immediate diagonal win at col 6 -> Agent MUST block at col 6
+    assert ab.choose_action(state, time_limit=0.3) == 6

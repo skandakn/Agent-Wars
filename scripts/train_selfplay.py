@@ -1,9 +1,11 @@
-"""Progressive self-play trainer to build a symmetry-canonicalized opening & blunder book."""
+"""Progressive self-play trainer for AgentWars opening & blunder-avoidance books."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Hashable, Optional
 
@@ -11,13 +13,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agentwars.arena import play_match
+from agentwars.arena import play_match, run_arena
+from agentwars.core.base import GameState
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
 from agentwars.core.mcts import MCTSAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.live_game import LiveGameState
+from agentwars.games.othello import OthelloState
 
 LIVE_SPECS: dict[str, tuple[int, int, int]] = {
     "live": (3, 3, 3),
@@ -25,6 +29,7 @@ LIVE_SPECS: dict[str, tuple[int, int, int]] = {
     "live5": (5, 5, 4),
     "live6": (6, 6, 4),
 }
+DEFAULT_BOOK_PATH = str(REPO_ROOT / "agentwars" / "data" / "trained_book.json")
 
 
 def make_game_factory(game: str):
@@ -112,20 +117,35 @@ class SymmetryMemoryProxy(ExperienceMemory):
         super().record_game(canon_history, winner, my_player)
 
 
+def _game_spec(game: str) -> tuple[Callable[[], GameState], tuple[int, int], str]:
+    if game in LIVE_SPECS:
+        rows, cols, win_k = LIVE_SPECS[game]
+        return (
+            lambda r=rows, c=cols, k=win_k: LiveGameState(rows=r, cols=c, win_k=k),
+            (rows, cols),
+            "cell",
+        )
+    if game == "connect4":
+        return lambda: ConnectKState(rows=6, cols=7, win_k=4), (6, 7), "col"
+    if game == "othello":
+        return lambda: OthelloState(size=6), (6, 6), "cell"
+    raise ValueError(f"Unknown game: {game!r}")
+
+
 def train(
     game: str = "all",
     epochs: int = 4,
     games_per_epoch: int = 12,
     time_limit: float = 0.06,
-    output_path: str = "agentwars/data/trained_book.json",
+    output_path: str = DEFAULT_BOOK_PATH,
 ) -> ExperienceMemory:
+    """Train the symmetry-canonicalized book against rotating opponents."""
     games_to_run = (
         list(LIVE_SPECS.keys()) + ["connect4"]
         if game == "all"
         else [game]
     )
     root_mem = ExperienceMemory(output_path)
-
     opponents = [
         RandomAgent(seed=42),
         GreedyHeuristicAgent(),
@@ -172,22 +192,140 @@ def train(
     return root_mem
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train symmetry-canonicalized AgentWars book")
+def train_selfplay(
+    game: str = "live5",
+    output_path: str = DEFAULT_BOOK_PATH,
+    greedy_games: int = 12,
+    mcts_games: int = 8,
+    selfplay_games: int = 10,
+    max_depth: int = 5,
+    time_limit: float = 0.12,
+    max_entries: int = 2000,
+    eval_games: int = 10,
+) -> ExperienceMemory:
+    initial_fn, board_shape, action_mode = _game_spec(game)
+    memory = ExperienceMemory(
+        filepath=None,
+        board_shape=board_shape,
+        action_mode=action_mode,
+    )
+    ab_learner = AlphaBetaAgent(
+        name="AlphaBetaLearner", max_depth=max_depth, memory=memory
+    )
+
+    print(f"=== Progressive Self-Play Training ({game}) ===")
+    greedy = GreedyHeuristicAgent(name="GreedyHeuristic")
+    s1 = run_arena(
+        initial_fn, ab_learner, greedy, num_games=greedy_games, time_limit=time_limit, learn=True
+    )
+    print(
+        f"[Epoch 1: AB vs Greedy] AB wins={s1.p1_wins}, Greedy wins={s1.p2_wins}, "
+        f"draws={s1.draws}, win_rate={s1.p1_win_rate:.2%}, states={len(memory)}"
+    )
+
+    mcts = MCTSAgent(name="MCTS", seed=42)
+    s2 = run_arena(
+        initial_fn, ab_learner, mcts, num_games=mcts_games, time_limit=time_limit, learn=True
+    )
+    print(
+        f"[Epoch 2: AB vs MCTS]   AB wins={s2.p1_wins}, MCTS wins={s2.p2_wins}, "
+        f"draws={s2.draws}, win_rate={s2.p1_win_rate:.2%}, states={len(memory)}"
+    )
+
+    ab_sparring = AlphaBetaAgent(
+        name="AlphaBetaSparring", max_depth=max_depth, memory=memory
+    )
+    s3 = run_arena(
+        initial_fn, ab_learner, ab_sparring, num_games=selfplay_games, time_limit=time_limit, learn=True
+    )
+    print(
+        f"[Epoch 3: AB vs AB]     P1 wins={s3.p1_wins}, P2 wins={s3.p2_wins}, "
+        f"draws={s3.draws}, states={len(memory)}"
+    )
+
+    removed = memory.prune_memory(max_entries=max_entries)
+    t_save0 = time.perf_counter()
+    memory.save(output_path)
+    save_ms = (time.perf_counter() - t_save0) * 1000.0
+    t_load0 = time.perf_counter()
+    reloaded = ExperienceMemory(
+        filepath=output_path,
+        board_shape=board_shape,
+        action_mode=action_mode,
+    )
+    load_ms = (time.perf_counter() - t_load0) * 1000.0
+    print(
+        f"[Saved] {output_path} (entries={len(reloaded)}, pruned={removed}, "
+        f"save={save_ms:.2f}ms, load={load_ms:.2f}ms)"
+    )
+
+    if eval_games > 0:
+        mem_agent = AlphaBetaAgent(
+            name="AlphaBetaMemorized", max_depth=max_depth, memory=reloaded
+        )
+        baseline_agent = AlphaBetaAgent(
+            name="AlphaBetaBaseline", max_depth=max_depth, memory=ExperienceMemory()
+        )
+        eval_stats = run_arena(
+            initial_fn,
+            mem_agent,
+            baseline_agent,
+            num_games=eval_games,
+            time_limit=time_limit,
+            learn=False,
+        )
+        print(
+            f"[Verify: Memorized vs Un-memorized] "
+            f"Memorized={eval_stats.p1_wins}, Baseline={eval_stats.p2_wins}, "
+            f"Draws={eval_stats.draws}, WinRate={eval_stats.p1_win_rate:.2%}"
+        )
+
+    return reloaded
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train AgentWars opening books.")
+    parser.add_argument(
+        "--mode", choices=("legacy", "progressive"), default="legacy"
+    )
     parser.add_argument(
         "--game",
         default="all",
-        choices=["all", "live", "live4", "live5", "live6", "connect4"],
+        choices=["all", *LIVE_SPECS, "connect4", "othello"],
     )
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--games", type=int, default=8)
     parser.add_argument("--time-limit", type=float, default=0.08)
-    parser.add_argument("--out", default="agentwars/data/trained_book.json")
+    parser.add_argument("--out", "--output", dest="output", default=DEFAULT_BOOK_PATH)
+    parser.add_argument("--greedy-games", type=int, default=12)
+    parser.add_argument("--mcts-games", type=int, default=8)
+    parser.add_argument("--selfplay-games", type=int, default=10)
+    parser.add_argument("--max-depth", type=int, default=5)
+    parser.add_argument("--max-entries", type=int, default=2000)
+    parser.add_argument("--eval-games", type=int, default=10)
     args = parser.parse_args()
-    train(
-        game=args.game,
-        epochs=args.epochs,
-        games_per_epoch=args.games,
-        time_limit=args.time_limit,
-        output_path=args.out,
-    )
+
+    if args.mode == "legacy":
+        train(
+            game=args.game,
+            epochs=args.epochs,
+            games_per_epoch=args.games,
+            time_limit=args.time_limit,
+            output_path=args.output,
+        )
+    else:
+        train_selfplay(
+            game=args.game,
+            output_path=args.output,
+            greedy_games=args.greedy_games,
+            mcts_games=args.mcts_games,
+            selfplay_games=args.selfplay_games,
+            max_depth=args.max_depth,
+            time_limit=args.time_limit,
+            max_entries=args.max_entries,
+            eval_games=args.eval_games,
+        )
+
+
+if __name__ == "__main__":
+    main()

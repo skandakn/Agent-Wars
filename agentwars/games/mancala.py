@@ -115,11 +115,19 @@ class MancalaState(GameState):
         store_diff = (p1_store - p2_store) if player == 1 else (p2_store - p1_store)
         side_diff = (p1_side - p2_side) if player == 1 else (p2_side - p1_side)
 
-        # Bonus for guaranteed extra-turn threats and non-empty pits on active side
+        # Bonus for guaranteed extra-turn threats & direct capture setups
         my_off = 0 if player == 1 else 7
         my_store = 6 if player == 1 else 13
-        extra_turns = sum(
-            1 for i in range(6)
-            if self.pits[my_off + i] > 0 and (my_off + i + self.pits[my_off + i]) % 14 == my_store
-        )
-        return store_diff * 12.0 + side_diff * 2.5 + extra_turns * 6.0
+        extra_turns = 0
+        capture_pot = 0.0
+        for i in range(6):
+            st = self.pits[my_off + i]
+            if st > 0:
+                landing = (my_off + i + st) % 14
+                if landing == my_store:
+                    extra_turns += 1
+                elif my_off <= landing < my_off + 6 and self.pits[landing] == 0:
+                    opp_stones = self.pits[12 - landing]
+                    if opp_stones > 0:
+                        capture_pot += opp_stones * 2.5
+        return store_diff * 14.0 + side_diff * 2.5 + extra_turns * 7.0 + capture_pot

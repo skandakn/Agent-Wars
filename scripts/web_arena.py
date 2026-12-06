@@ -8,12 +8,16 @@ ExperienceMemory learn from mistakes across rounds.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import math
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +48,8 @@ ELO_RATINGS: dict[str, float] = {
     "Random-Bot": 1200.0,
 }
 MATCH_HISTORY: list[dict[str, Any]] = []
+_COMPETITION_LOCK = threading.Lock()
+_MAX_REQUEST_BYTES = 16 * 1024
 
 
 def _update_elo(ra: float, rb: float, score_a: float, k: float = 32.0) -> tuple[float, float]:
@@ -82,7 +88,9 @@ def _snapshot_board(state: GameState) -> list[int]:
 
 def make_agent(kind: str, memory: ExperienceMemory) -> BaseAgent:
     if kind == "champion":
-        return AlphaBetaAgent(name="ChampionAB", max_depth=10, memory=memory)
+        return AlphaBetaAgent(name="ChampionAB", max_depth=16, memory=memory)
+    if kind == "elite8":
+        return AlphaBetaAgent(name="EliteAB-8", max_depth=8)
     if kind == "sparring":
         return AlphaBetaAgent(name="SparringAB-6", max_depth=6)
     if kind == "mcts":
@@ -253,6 +261,7 @@ HTML_PAGE = """<!doctype html>
     </label>
     <label>Opponent Bot
       <select id="opponent">
+        <option value="elite8">EliteAB-8</option>
         <option value="sparring">SparringAB-6</option>
         <option value="mcts">MCTS-Bot</option>
         <option value="greedy">Greedy-Bot</option>
@@ -357,7 +366,15 @@ async function runCompetition() {
     tbody.innerHTML = '';
     for (const row of data.rounds) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>#${row.round}</td><td>${row.wins}-${row.draws}-${row.losses}</td><td>${row.win_rate}%</td><td>${row.avg_ms}</td><td>${row.max_ms}</td><td>${row.learned_states}</td><td>${row.blocked_mistakes}</td>`;
+      for (const value of [
+        `#${row.round}`, `${row.wins}-${row.draws}-${row.losses}`,
+        `${row.win_rate}%`, row.avg_ms, row.max_ms,
+        row.learned_states, row.blocked_mistakes
+      ]) {
+        const td = document.createElement('td');
+        td.textContent = String(value);
+        tr.appendChild(td);
+      }
       tbody.appendChild(tr);
     }
     document.getElementById('runStatus').textContent =
@@ -426,19 +443,73 @@ class ArenaHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, status=404)
 
     def do_POST(self) -> None:
-        if self.path == "/api/compete":
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length) or b"{}")
-            res = run_competition(
-                game_key=body.get("game", "live5"),
-                opp_kind=body.get("opponent", "sparring"),
-                rounds=min(10, max(1, int(body.get("rounds", 3)))),
-                games_per_round=min(20, max(2, int(body.get("games", 4)))),
-                time_limit=min(3.5, max(0.05, float(body.get("time_limit", 0.12)))),
-            )
-            self._send_json(res)
-        else:
+        if self.path != "/api/compete":
             self._send_json({"error": "not found"}, status=404)
+            return
+
+        # Reject DNS-rebinding and cross-site browser requests. Requests from
+        # command-line clients may omit Origin; browser requests may not spoof
+        # a different origin than the Host they reached.
+        host = self.headers.get("Host", "").lower()
+        if not host or (not self.server.allow_remote and host.split(":", 1)[0] not in {"localhost", "127.0.0.1", "[::1]", "::1"}):
+            self._send_json({"error": "invalid host"}, status=403)
+            return
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed_origin = urlsplit(origin)
+            if parsed_origin.scheme != "http" or parsed_origin.netloc.lower() != host:
+                self._send_json({"error": "cross-origin request rejected"}, status=403)
+                return
+
+        if self.headers.get_content_type() != "application/json":
+            self._send_json({"error": "content type must be application/json"}, status=415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except (TypeError, ValueError):
+            length = -1
+        if length < 0 or length > _MAX_REQUEST_BYTES:
+            self._send_json({"error": "invalid request size"}, status=413 if length > _MAX_REQUEST_BYTES else 400)
+            return
+
+        try:
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("request must be a JSON object")
+            game = body.get("game", "live5")
+            opponent = body.get("opponent", "sparring")
+            rounds = body.get("rounds", 3)
+            games = body.get("games", 4)
+            time_limit = body.get("time_limit", 0.12)
+            if game not in GAME_SPECS:
+                raise ValueError("unknown game")
+            if opponent not in {"champion", "elite8", "sparring", "mcts", "greedy", "random"}:
+                raise ValueError("unknown opponent")
+            if type(rounds) is not int or not 1 <= rounds <= 10:
+                raise ValueError("rounds must be an integer from 1 to 10")
+            if type(games) is not int or not 2 <= games <= 20:
+                raise ValueError("games must be an integer from 2 to 20")
+            if isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)):
+                raise ValueError("time_limit must be numeric")
+            time_limit = float(time_limit)
+            if not math.isfinite(time_limit) or not 0.05 <= time_limit <= 3.5:
+                raise ValueError("time_limit must be between 0.05 and 3.5 seconds")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if not _COMPETITION_LOCK.acquire(blocking=False):
+            self._send_json({"error": "a competition is already running"}, status=409)
+            return
+        try:
+            result = run_competition(game, opponent, rounds, games, time_limit)
+        except Exception:
+            # Do not expose internal exception details or filesystem paths.
+            self._send_json({"error": "competition failed"}, status=500)
+            return
+        finally:
+            _COMPETITION_LOCK.release()
+        self._send_json(result)
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -448,8 +519,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run AgentWars browser competition server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow non-loopback binding (unsafe on untrusted networks; no authentication is configured)",
+    )
     args = parser.parse_args()
+    try:
+        is_loopback = args.host.lower() == "localhost" or ipaddress.ip_address(args.host).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback and not args.allow_remote:
+        parser.error("non-loopback --host requires explicit --allow-remote")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     server = ThreadingHTTPServer((args.host, args.port), ArenaHandler)
+    server.allow_remote = args.allow_remote
     print(f"AgentWars Browser Arena listening on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()
 

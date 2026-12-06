@@ -27,3 +27,9 @@ Game-engine stars such as Babylon.js, Recast Navigation, Jolt Physics, and sever
 - Exported `SearchMetrics` from `agentwars.core` for benchmark scripts and callers.
 
 These are adaptations of the starred projects' ideas, not copied skill packs or runtime dependencies.
+
+## Follow-up research beyond starred repositories
+
+Reviewed the independent [Pascal Pons Connect Four solver](https://github.com/PascalPons/connect4), including its compact position representation in [`Position.hpp`](https://github.com/PascalPons/connect4/blob/master/Position.hpp). It uses bitboards and a compact key instead of repeatedly hashing a full cell array. AgentWars now applies that principle independently: its key uses both player bitboards plus dimensions, win length, active player, move count, last move, and pass count. This preserves turn/rule distinctions while reducing key size; no solver code was copied. The source project is AGPL-3.0, so its implementation was not imported.
+
+Validation on the previous workspace snapshot: `compileall` and `git diff --check` passed. Pytest collected 55 tests: 52 passed and 3 failed. Two failed strict speed thresholds (61.24 ms vs 50 ms and 1.097 ms vs 1 ms); the third exposed a test/implementation API mismatch (`epochs` and `games_per_epoch` are not accepted by `train_selfplay`). The new key optimization itself has not yet been benchmarked separately.

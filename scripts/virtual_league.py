@@ -18,7 +18,11 @@ from agentwars.core.mcts import MCTSAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.breakthrough import BreakthroughState
+from agentwars.games.dots_and_boxes import DotsAndBoxesState
 from agentwars.games.live_game import LiveGameState
+from agentwars.games.mancala import MancalaState
+from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
 
@@ -27,12 +31,24 @@ def make_factory(game: str):
         return lambda: LiveGameState(rows=3, cols=3, win_k=3)
     if game == "live5":
         return lambda: LiveGameState(rows=5, cols=5, win_k=4)
+    if game == "gomoku9":
+        return lambda: LiveGameState(rows=9, cols=9, win_k=5)
     if game == "live6":
         return lambda: LiveGameState(rows=6, cols=6, win_k=4)
     if game == "connect4":
         return lambda: ConnectKState(rows=6, cols=7, win_k=4)
+    if game == "connect7":
+        return lambda: ConnectKState(rows=7, cols=9, win_k=5)
     if game == "othello":
         return lambda: OthelloState(size=6)
+    if game == "breakthrough":
+        return lambda: BreakthroughState(6, 6)
+    if game == "dotsboxes":
+        return lambda: DotsAndBoxesState(3, 3)
+    if game == "mancala":
+        return lambda: MancalaState()
+    if game == "nim":
+        return lambda: NimState((3, 5, 7))
     raise ValueError(f"Unknown game: {game}")
 
 
@@ -162,7 +178,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--game",
         default="live5",
-        choices=["live", "live5", "live6", "connect4", "othello"],
+        choices=["live", "live5", "live6", "gomoku9", "connect4", "connect7", "othello", "breakthrough", "dotsboxes", "mancala", "nim"],
     )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--games", type=int, default=6)

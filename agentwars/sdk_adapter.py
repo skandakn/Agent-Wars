@@ -22,6 +22,28 @@ from agentwars.core.memory import ExperienceMemory
 
 logger = logging.getLogger("agentwars.sdk")
 
+_SENSITIVE_KEYS = {"token", "access_token", "api_token", "api_key", "secret", "password", "authorization", "credential"}
+
+
+def _redact_sensitive(value: Any, depth: int = 0) -> Any:
+    """Copy SDK payloads while removing credential-like fields before logging."""
+    if depth >= 12:
+        return "<maximum nesting reached>"
+    if isinstance(value, dict):
+        redacted = {}
+        for key, child in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if normalized in _SENSITIVE_KEYS or any(
+                marker in normalized for marker in ("api_key", "token", "password", "secret", "authorization")
+            ):
+                redacted[key] = "<redacted>"
+            else:
+                redacted[key] = _redact_sensitive(child, depth + 1)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_sensitive(item, depth + 1) for item in value[:10000]]
+    return value
+
 
 def _decode_external_action(ext_action: Any, rows: int, cols: int) -> Any:
     """Decode external SDK action ((r, c), {'row': r, 'col': c}, 'a1', 'r,c', 'pass') to internal."""
@@ -104,7 +126,8 @@ class CompetitionRunner:
         match_log_dir: Optional[str | Path] = "data/match_logs",
     ) -> None:
         self.parser = parser
-        self.memory = ExperienceMemory(memory_path)
+        agent_mem = getattr(agent, "memory", None) if agent is not None else None
+        self.memory = agent_mem if isinstance(agent_mem, ExperienceMemory) else ExperienceMemory(memory_path)
         self.agent = agent if agent is not None else HybridPortfolioAgent(memory=self.memory)
         self.time_limit = time_limit
         self.hard_timeout_slack = hard_timeout_slack
@@ -145,8 +168,8 @@ class CompetitionRunner:
     ) -> None:
         self._turn_logs.append(
             {
-                "state": raw_state,
-                "raw_state": raw_state,
+                "state": _redact_sensitive(raw_state),
+                "raw_state": _redact_sensitive(raw_state),
                 "valid_actions": list(valid_actions),
                 "action": action,
                 "player": player,
@@ -220,10 +243,9 @@ class CompetitionRunner:
             except concurrent.futures.TimeoutError:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 logger.error(
-                    "Hard timeout exceeded (%.1f ms); returning fallback=%r | raw_state=%r",
+                    "Hard timeout exceeded (%.1f ms); returning fallback=%r",
                     elapsed_ms,
                     fallback,
-                    raw_state,
                 )
                 self._record_turn_log(
                     raw_state, valid_actions, fallback, self.my_player, elapsed_ms
@@ -246,11 +268,10 @@ class CompetitionRunner:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_turn_log(raw_state, valid_actions, action, player, elapsed_ms)
             logger.info(
-                "Turn complete | move=%r | elapsed_ms=%.2f | budget_s=%.2f | raw_state=%r",
+                "Turn complete | move=%r | elapsed_ms=%.2f | budget_s=%.2f",
                 action,
                 elapsed_ms,
                 turn_budget,
-                raw_state,
             )
             return action
         except Exception as exc:
