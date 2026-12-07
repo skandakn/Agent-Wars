@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -72,13 +73,18 @@ def get_required_config() -> tuple[str, str, float]:
     load_env_file()
     token = os.environ.get("AGENTWARS_API_TOKEN", "").strip()
     server_url = os.environ.get("AGENTWARS_SERVER_URL", "").strip()
-    time_limit = float(os.environ.get("AGENTWARS_TIME_LIMIT", "3.4"))
+    try:
+        time_limit = float(os.environ.get("AGENTWARS_TIME_LIMIT", "3.4"))
+    except ValueError as exc:
+        raise RuntimeError("AGENTWARS_TIME_LIMIT must be a number between 0.05 and 4.5") from exc
 
     if not token or token == "your_team_api_token_here":
         raise RuntimeError(
             "AGENTWARS_API_TOKEN is not set. Put it in a gitignored `.env` file "
             "or export it in your shell."
         )
+    if not math.isfinite(time_limit) or not 0.05 <= time_limit <= 4.5:
+        raise RuntimeError("AGENTWARS_TIME_LIMIT must be a finite number between 0.05 and 4.5")
     return token, server_url, time_limit
 
 
@@ -205,10 +211,9 @@ def run_live() -> None:
     token, server_url, time_limit = get_required_config()
     runner = build_runner(time_limit=time_limit)
     log.info(
-        "Live runner initialized | server_url=%s | time_limit=%.2fs | token_len=%d",
-        server_url or "<sdk-default>",
+        "Live runner initialized | server_url_configured=%s | time_limit=%.2fs",
+        bool(server_url),
         time_limit,
-        len(token),
     )
 
     # TODO(member-1): Wire the official AgentWars SDK client once released at 9:00 AM:

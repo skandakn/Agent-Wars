@@ -1,4 +1,4 @@
-"""Hybrid portfolio agent combining Alpha-Beta + MCTS + ExperienceMemory."""
+"""Hybrid portfolio agent combining Alpha-Beta, Exact Endgame Solver, MCTS, and Memory."""
 
 from __future__ import annotations
 
@@ -16,10 +16,23 @@ from agentwars.core.minimax import AlphaBetaAgent
 _DEFAULT_TUNED_PATH = (
     Path(__file__).resolve().parent.parent.parent / "data" / "tuned_params.json"
 )
+_TACTICAL_EXACT_GAMES = frozenset({"NimState", "MancalaState", "DotsAndBoxesState"})
+_HIGH_BRANCH_GAMES = frozenset({"OthelloState", "BreakthroughState"})
+
+
+def _estimate_remaining_plies(state: GameState, num_actions: int) -> int:
+    """Estimate remaining plies/empty slots to distinguish true endgames from narrow openings."""
+    if hasattr(state, "board") and isinstance(state.board, (tuple, list)):
+        return state.board.count(0)
+    if hasattr(state, "edges") and isinstance(state.edges, (tuple, list)):
+        return state.edges.count(0)
+    if hasattr(state, "heaps") and isinstance(state.heaps, (tuple, list)):
+        return sum(state.heaps)
+    return num_actions
 
 
 class HybridPortfolioAgent(BaseAgent):
-    """Selects Opening Book, Alpha-Beta (PVS+LMR+NMP), or MCTS (RAVE+PW)."""
+    """Game-family-aware portfolio: Book, Exact Endgame Solver, Alpha-Beta, and MCTS."""
 
     def __init__(
         self,
@@ -33,7 +46,7 @@ class HybridPortfolioAgent(BaseAgent):
         self.name = name
         self.memory = memory if memory is not None else ExperienceMemory()
 
-        branch_thresh = 36
+        branch_thresh = 64
         endgame_thresh = 10
         mcts_exp = 1.414
         mcts_depth = 40
@@ -61,6 +74,9 @@ class HybridPortfolioAgent(BaseAgent):
         self.alphabeta = AlphaBetaAgent(
             name=f"{name}-AB", max_depth=max_depth, memory=self.memory
         )
+        self.endgame_solver = AlphaBetaAgent(
+            name=f"{name}-ExactEndgame", max_depth=64, memory=self.memory
+        )
         self.mcts = MCTSAgent(
             name=f"{name}-MCTS",
             exploration=mcts_exp,
@@ -68,12 +84,74 @@ class HybridPortfolioAgent(BaseAgent):
             memory=self.memory,
         )
         self.last_search = SearchMetrics(engine="hybrid")
+        from agentwars.core.opponents import OpponentTracker
 
-    def _remaining_cells(self, state: GameState, num_actions: int) -> int:
-        board = getattr(state, "board", None)
-        if isinstance(board, tuple):
-            return board.count(0)
-        return num_actions
+        self.opponent_tracker = OpponentTracker()
+        self.current_style: str = "solid"
+        self._last_my_state: Optional[GameState] = None
+        self._last_my_action: Any = None
+
+    def _update_opponent_model(self, state: GameState) -> None:
+        if self._last_my_state is None or self._last_my_action is None:
+            return
+        try:
+            after_me = self._last_my_state.apply_action(self._last_my_action)
+        except Exception:
+            return
+        if after_me.is_terminal() or after_me.current_player() == state.current_player():
+            return
+
+        opp_legal = after_me.legal_actions()
+        last_move = getattr(state, "last_move", None)
+        if last_move is not None and last_move in opp_legal:
+            try:
+                if after_me.apply_action(last_move).state_key() == state.state_key():
+                    self.opponent_tracker.observe(after_me, last_move)
+                    self.current_style = self.opponent_tracker.recommended_style()
+                    return
+            except Exception:
+                pass
+
+        target_key = state.state_key()
+        for cand in after_me.order_actions(opp_legal)[:16]:
+            try:
+                if after_me.apply_action(cand).state_key() == target_key:
+                    self.opponent_tracker.observe(after_me, cand)
+                    self.current_style = self.opponent_tracker.recommended_style()
+                    return
+            except Exception:
+                continue
+
+    def _select_agent(self, state: GameState, actions: list[Any], time_limit: float) -> BaseAgent:
+        num_actions = len(actions)
+        remaining = _estimate_remaining_plies(state, num_actions)
+
+        # 1. Exact Endgame Solver when <= endgame_threshold plies/empties remain
+        if remaining <= self.endgame_threshold and num_actions <= self.endgame_threshold:
+            return self.endgame_solver
+
+        # 2. Extra-turn / Nim-like tactical games always use AlphaBeta
+        cls_name = type(state).__name__
+        if cls_name in _TACTICAL_EXACT_GAMES:
+            return self.alphabeta
+
+        eff_threshold = (
+            max(16, self.mcts_branch_threshold - 8)
+            if self.current_style == "sharp"
+            else self.mcts_branch_threshold
+        )
+
+        # 3. High-branching positional games route to MCTS in opening/midgame
+        if cls_name in _HIGH_BRANCH_GAMES:
+            threshold = min(eff_threshold, 16)
+            if num_actions > threshold and time_limit >= 0.4:
+                return self.mcts
+            return self.alphabeta
+
+        # 4. General grid/board games: MCTS above branch threshold, else AlphaBeta
+        if num_actions > eff_threshold and time_limit >= 0.4:
+            return self.mcts
+        return self.alphabeta
 
     def choose_action(
         self,
@@ -89,6 +167,8 @@ class HybridPortfolioAgent(BaseAgent):
             self.last_search = SearchMetrics(
                 engine="trivial", elapsed_seconds=time.perf_counter() - started
             )
+            self._last_my_state = state
+            self._last_my_action = actions[0]
             return actions[0]
 
         # 1. Instant <1ms opening book shortcut via ExperienceMemory
@@ -97,21 +177,21 @@ class HybridPortfolioAgent(BaseAgent):
             self.last_search = SearchMetrics(
                 engine="book", elapsed_seconds=time.perf_counter() - started
             )
+            self._last_my_state = state
+            self._last_my_action = book_move
             return book_move
 
-        # 2. Dynamic endgame handoff: force exact Alpha-Beta once branching/empty cells drop
-        remaining = self._remaining_cells(state, len(actions))
-        if len(actions) <= self.endgame_threshold or remaining <= self.endgame_threshold:
-            agent: BaseAgent = self.alphabeta
-        elif len(actions) > self.mcts_branch_threshold and time_limit >= 0.4:
-            agent = self.mcts
-        else:
-            agent = self.alphabeta
-
+        self._update_opponent_model(state)
+        agent = self._select_agent(state, actions, time_limit)
         action = agent.choose_action(state, valid_actions=actions, time_limit=time_limit)
+        self._last_my_state = state
+        self._last_my_action = action
         metrics = agent.last_search
+        engine_label = (
+            "exact_endgame" if agent is self.endgame_solver else metrics.engine
+        )
         self.last_search = SearchMetrics(
-            engine=metrics.engine,
+            engine=engine_label,
             nodes=metrics.nodes,
             completed_depth=metrics.completed_depth,
             iterations=metrics.iterations,
@@ -126,3 +206,7 @@ class HybridPortfolioAgent(BaseAgent):
         my_player: int,
     ) -> None:
         self.memory.record_game(history, winner, my_player)
+        self.opponent_tracker.reset()
+        self.current_style = "solid"
+        self._last_my_state = None
+        self._last_my_action = None

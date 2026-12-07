@@ -30,6 +30,18 @@ class ActionStats:
             return 0.5
         return (self.wins + 0.5 * self.draws) / total
 
+    def wilson_lower_bound(self, z: float = 1.645) -> float:
+        """Return the Wilson score lower confidence bound on win rate."""
+        n = self.visits
+        if n <= 0:
+            return 0.0
+        p = self.win_rate()
+        z2 = z * z
+        denom = 1.0 + z2 / n
+        center = p + z2 / (2.0 * n)
+        rad = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+        return max(0.0, (center - rad) / denom)
+
     def score_bias(self) -> float:
         """Return a bounded heuristic bias for winning lines and mistakes."""
         if self.visits == 0 and self.penalty == 0.0 and self.opening_bonus == 0.0:
@@ -157,34 +169,60 @@ def make_grid_symmetry_fn(
     else:
         modes = (0, 1, 2, 3)
 
-    def canonicalize(state_key: Hashable, action: Any) -> tuple[Hashable, Any]:
+    def canonicalize_many(
+        state_key: Hashable, actions: list[Any]
+    ) -> tuple[Hashable, list[Any]]:
+        # Support 9-tuple bitboard keys from LiveGameState:
+        # (rows, cols, win_k, plus_bits, minus_bits, player, moves_played, last_move, consecutive_passes)
         if (
-            not isinstance(state_key, tuple)
-            or len(state_key) < 2
-            or not isinstance(state_key[0], tuple)
-            or len(state_key[0]) != expected_len
+            isinstance(state_key, tuple)
+            and len(state_key) == 9
+            and state_key[0] == rows
+            and state_key[1] == cols
+            and isinstance(state_key[3], int)
+            and isinstance(state_key[4], int)
         ):
-            return state_key, action
-
-        board = state_key[0]
-        rest = state_key[1:]
-        best_board: Optional[tuple[int, ...]] = None
-        best_action: Any = action
-
+            plus_bits = state_key[3]
+            minus_bits = state_key[4]
+            player = state_key[5]
+            consecutive_passes = state_key[8]
+            board = tuple(
+                1 if (plus_bits >> idx) & 1 else (-1 if (minus_bits >> idx) & 1 else 0)
+                for idx in range(expected_len)
+            )
+            rest: tuple[Any, ...] = (player, consecutive_passes)
+        elif (
+            isinstance(state_key, tuple)
+            and len(state_key) >= 2
+            and isinstance(state_key[0], tuple)
+            and len(state_key[0]) == expected_len
+        ):
+            board = state_key[0]
+            rest = state_key[1:]
+        else:
+            return state_key, list(actions)
+        transforms: list[tuple[tuple[int, ...], Callable[[Any], Any]]] = []
         for mode in modes:
             t_board, map_act = _transform_board(board, mode)
-            t_action = map_act(action)
-            if best_board is None or t_board < best_board:
-                best_board = t_board
-                best_action = t_action
-            elif t_board == best_board:
-                try:
-                    if t_action < best_action:
-                        best_action = t_action
-                except TypeError:
-                    pass
+            transforms.append((t_board, map_act))
+        best_board = min(item[0] for item in transforms)
+        best_maps = tuple(map_act for t_board, map_act in transforms if t_board == best_board)
+        canonical_actions: list[Any] = []
+        for action in actions:
+            mapped = [map_act(action) for map_act in best_maps]
+            try:
+                canonical_actions.append(min(mapped))
+            except TypeError:
+                canonical_actions.append(mapped[0])
+        return (best_board, *rest), canonical_actions
 
-        return (best_board, *rest), best_action
+    def canonicalize(state_key: Hashable, action: Any) -> tuple[Hashable, Any]:
+        key, actions = canonicalize_many(state_key, [action])
+        return key, actions[0]
+
+    # Batch users (notably book lookup) can reuse transformed boards rather
+    # than rebuilding each symmetry once for every legal action.
+    setattr(canonicalize, "canonicalize_many", canonicalize_many)
 
     return canonicalize
 
@@ -252,8 +290,6 @@ class ExperienceMemory:
             return True
         if stats.losses >= 2 and stats.wins == 0:
             return True
-        if stats.losses >= 3 and stats.win_rate() < 0.25:
-            return True
         return False
 
     def suggest_book_move(
@@ -262,12 +298,18 @@ class ExperienceMemory:
         legal_actions: list[Any],
         min_visits: int = 3,
         min_win_rate: float = 0.55,
+        z: float = 1.645,
     ) -> Optional[Any]:
-        """Return a proven opening book move in <1ms using UCB scoring, or None."""
+        """Return a proven opening book move in <1ms using Wilson-bounded UCB, or None."""
         if not legal_actions:
             return None
 
-        c_key0, _ = self.canonicalize(state_key, legal_actions[0])
+        batch = getattr(self.symmetry_fn, "canonicalize_many", None) if self.symmetry_fn else None
+        if batch is not None:
+            c_key0, canonical_actions = batch(state_key, legal_actions)
+        else:
+            c_key0, _ = self.canonicalize(state_key, legal_actions[0])
+            canonical_actions = [self.canonicalize(state_key, action)[1] for action in legal_actions]
         state_map = self._table.get(self._k(c_key0))
         if not state_map:
             return None
@@ -278,21 +320,24 @@ class ExperienceMemory:
         best_action: Optional[Any] = None
         best_score = -math.inf
 
-        for act in legal_actions:
-            _, c_act = self.canonicalize(state_key, act)
+        for act, c_act in zip(legal_actions, canonical_actions):
             stats = state_map.get(self._a(c_act))
             if stats is None:
                 continue
             if stats.visits < min_visits:
                 continue
-            wr = stats.win_rate()
-            if wr < min_win_rate:
+            lb = stats.wilson_lower_bound(z=z)
+            if lb < min_win_rate:
                 continue
-            if stats.penalty >= 15.0 or (stats.losses >= 2 and stats.wins == 0):
+            if (
+                stats.wins == 0
+                and stats.draws == 0
+                and (stats.penalty >= 15.0 or stats.losses >= 2)
+            ) or (stats.losses >= 3 and stats.win_rate() < 0.25):
                 continue
 
             ucb_score = (
-                wr
+                lb
                 + 0.25 * math.sqrt(log_total / stats.visits)
                 + stats.opening_bonus * 0.01
             )

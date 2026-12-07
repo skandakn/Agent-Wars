@@ -64,6 +64,8 @@ class _MCTSNode:
 
         return max(self.children, key=_score)
 
+    ucb1_select = ucb_rave_select
+
 
 class MCTSAgent(BaseAgent):
     """RAVE/AMAF + Progressive Widening MCTS agent for high-branching games."""
@@ -73,20 +75,24 @@ class MCTSAgent(BaseAgent):
         name: str = "MCTSAgent",
         exploration: float = 1.414,
         rollout_depth: int = 40,
+        rave_equiv: float = 300.0,
+        pw_coeff: float = 2.0,
+        pw_alpha: float = 0.5,
         memory: Optional[ExperienceMemory] = None,
         seed: Optional[int] = None,
-        pw_c: float = 2.0,
-        pw_alpha: float = 0.5,
-        rave_k: float = 300.0,
+        pw_c: Optional[float] = None,
+        rave_k: Optional[float] = None,
     ) -> None:
         self.name = name
         self.exploration = exploration
         self.rollout_depth = rollout_depth
+        self.rave_k = rave_k if rave_k is not None else rave_equiv
+        self.rave_equiv = self.rave_k
+        self.pw_c = pw_c if pw_c is not None else pw_coeff
+        self.pw_coeff = self.pw_c
+        self.pw_alpha = pw_alpha
         self.memory = memory if memory is not None else ExperienceMemory()
         self._rng = random.Random(seed)
-        self.pw_c = pw_c
-        self.pw_alpha = pw_alpha
-        self.rave_k = rave_k
         self.last_search = SearchMetrics(engine="mcts")
 
     def _record_search(self, started: float, iterations: int) -> None:
@@ -132,10 +138,37 @@ class MCTSAgent(BaseAgent):
 
         root = _MCTSNode(state=state)
 
-        # Filter out known fatal mistakes if safe alternatives exist
+        # 1. Filter out known fatal mistakes if safe alternatives exist
         safe = [a for a in root.untried_actions if not self.memory.is_known_mistake(root_key, a)]
         if safe:
             root.untried_actions = safe
+
+        # 2. Root forced-defense filter: eliminate moves allowing immediate 1-ply opponent win
+        if len(root.untried_actions) > 1:
+            non_losing = []
+            for act in root.untried_actions:
+                if time.perf_counter() >= deadline:
+                    break
+                nxt = state.apply_action(act)
+                if nxt.is_terminal() or nxt.current_player() == root_player:
+                    non_losing.append(act)
+                    continue
+                opp = nxt.current_player()
+                opp_wins = False
+                for opp_act in nxt.order_actions(nxt.legal_actions()):
+                    if time.perf_counter() >= deadline:
+                        break
+                    after = nxt.apply_action(opp_act)
+                    if after.is_terminal() and after.winner() == opp:
+                        opp_wins = True
+                        break
+                if not opp_wins:
+                    non_losing.append(act)
+            if non_losing:
+                root.untried_actions = non_losing
+                if len(root.untried_actions) == 1:
+                    self._record_search(started, iterations)
+                    return root.untried_actions[0]
 
         while time.perf_counter() < deadline:
             iterations += 1
@@ -203,10 +236,10 @@ class MCTSAgent(BaseAgent):
             self._record_search(started, iterations)
             return actions[0]
 
-        # Select most visited child (with ExperienceMemory tie-breaker)
+        # Select most visited child (with gentle ExperienceMemory tie-breaker)
         best_child = max(
             root.children,
-            key=lambda c: c.visits + self.memory.get_bias(root_key, c.action) * 0.5,
+            key=lambda c: c.visits + self.memory.get_bias(root_key, c.action) * 0.01,
         )
         self._record_search(started, iterations)
         return best_child.action
@@ -236,7 +269,6 @@ class MCTSAgent(BaseAgent):
             legal = cur.legal_actions()
             if not legal:
                 break
-
             cur_player = cur.current_player()
             if steps == 0 or len(legal) <= 6:
                 candidates = cur.order_actions(legal)[:6]

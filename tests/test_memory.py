@@ -104,3 +104,56 @@ def test_suggest_book_move_ucb_and_speed():
 
     assert suggested == 12
     assert elapsed_ms < 1.0, f"Book lookup took {elapsed_ms:.3f}ms"
+
+
+def test_wilson_lower_bound_rejects_low_sample_lucky_wins():
+    mem = ExperienceMemory()
+    s0 = LiveGameState(rows=4, cols=4, win_k=3)
+    sk = s0.state_key()
+    legal = s0.legal_actions()
+
+    # Move 5 has 2 wins, 1 loss (naive win_rate = 0.667 >= 0.55, but Wilson LB < 0.55)
+    mem.record_game([(sk, 5, 1)], winner=1, my_player=1)
+    mem.record_game([(sk, 5, 1)], winner=1, my_player=1)
+    mem.record_game([(sk, 5, 1)], winner=-1, my_player=1)
+    assert mem.suggest_book_move(sk, legal, min_visits=3, min_win_rate=0.55) is None
+
+    # Move 6 has 8 wins, 1 loss (high confidence -> Wilson LB > 0.55)
+    for _ in range(8):
+        mem.record_game([(sk, 6, 1)], winner=1, my_player=1)
+    mem.record_game([(sk, 6, 1)], winner=-1, my_player=1)
+    assert mem.suggest_book_move(sk, legal, min_visits=3, min_win_rate=0.55) == 6
+
+
+def test_opponent_tracker_estimates_greedy_and_blundering_bots():
+    from agentwars.core.baselines import GreedyHeuristicAgent
+    from agentwars.core.opponents import OpponentTracker
+
+    # 1. Greedy bot observed on LiveGameState(4, 4, 3)
+    tracker = OpponentTracker()
+    greedy = GreedyHeuristicAgent()
+    s = LiveGameState(rows=4, cols=4, win_k=3)
+    for _ in range(3):
+        if s.is_terminal():
+            break
+        act = greedy.choose_action(s, time_limit=0.1)
+        tracker.observe(s, act)
+        s = s.apply_action(act)
+
+    assert tracker.moves_observed == 3
+    assert tracker.greediness() >= 0.66
+    assert tracker.estimated_strength() in ("greedy", "tactical")
+
+    # 2. Blundering opponent missing a 1-ply win -> blunder_rate > 0 & 'sharp' style
+    tracker.reset()
+    win_board = (
+        1, 1, 0,
+        -1, -1, 0,
+        0, 0, 0,
+    )
+    s_win = LiveGameState(3, 3, 3, board=win_board, player=1, moves_played=4)
+    tracker.observe(s_win, 6)  # Misses win at 2 AND allows -1 win at 5
+    tracker.observe(s_win, 7)
+    assert tracker.blunder_rate() == 1.0
+    assert tracker.estimated_strength() == "random"
+    assert tracker.recommended_style() == "sharp"

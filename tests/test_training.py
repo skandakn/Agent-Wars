@@ -58,7 +58,6 @@ def test_train_selfplay_multi_size_book(tmp_path):
     raw = json.loads(open(book_path, "r", encoding="utf-8").read())
     assert len(raw) == len(mem)
 
-    # Verify multi-size symmetry canonicalization covers 3x3, 4x4, 5x5, 6x6 + Connect4 (6x7)
     sym = make_multi_live_symmetry_fn()
     for n in (3, 4, 5, 6):
         s = LiveGameState(rows=n, cols=n, win_k=min(n, 4)).apply_action(0)

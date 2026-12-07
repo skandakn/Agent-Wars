@@ -276,12 +276,43 @@ def test_overlapping_play_calls_under_cpu_load_no_deadlock(tmp_path):
         )
         t1.start()
         time.sleep(0.01)
-        # Overlapping second call must not deadlock; returns instant fallback
         t0 = time.perf_counter()
         second = runner.play(raw_state, valid_actions=[4, 5])
         assert (time.perf_counter() - t0) < 0.05
         assert second == 4
         t1.join(timeout=1.0)
         assert results == [1]
+    finally:
+        runner.close()
+
+
+class _TimeoutOnceAgent(BaseAgent):
+    name = "TimeoutOnceAgent"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def choose_action(self, state, valid_actions=None, time_limit=3.5):
+        self.calls += 1
+        if self.calls == 1:
+            time.sleep(0.3)
+        return valid_actions[-1]
+
+
+def test_watchdog_recovery_after_hard_timeout(tmp_path):
+    runner = CompetitionRunner(
+        parser=_parse_connect4,
+        agent=_TimeoutOnceAgent(),
+        memory_path=str(tmp_path / "watchdog.json"),
+        time_limit=0.05,
+        hard_timeout_slack=0.03,
+        match_log_dir=tmp_path / "logs",
+    )
+    raw_state = {"board": [0] * 42, "heights": [0] * 7, "player": 1}
+    try:
+        assert runner.play(raw_state, valid_actions=[1, 5]) == 1
+        assert runner.play(raw_state, valid_actions=[2, 6]) == 2
+        time.sleep(0.35)
+        assert runner.play(raw_state, valid_actions=[3, 4]) == 4
     finally:
         runner.close()

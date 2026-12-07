@@ -104,3 +104,47 @@ def test_competition_runner_roundtrip_all_four_game_adapters(tmp_path):
             runner.finish_match(winner=1)
         finally:
             runner.close()
+
+
+def test_zobrist_tt_book_lookup_and_opponent_tracker_integration():
+    import time
+    from agentwars.core.hybrid import HybridPortfolioAgent
+    from agentwars.core.memory import ExperienceMemory
+    from agentwars.core.minimax import AlphaBetaAgent
+
+    # 1. Zobrist TT keys in AlphaBetaAgent on LiveGameState
+    s = LiveGameState(rows=4, cols=4, win_k=3)
+    ab = AlphaBetaAgent(max_depth=4)
+    ab.choose_action(s, time_limit=0.2)
+    assert s.zobrist_hash() in ab._tt
+    assert all(isinstance(k, int) for k in ab._tt.keys())
+
+    # 2. Wilson-bounded book lookup at root (< 5ms, 0 search nodes)
+    mem = ExperienceMemory(board_shape=(4, 4), action_mode="cell")
+    sk = s.state_key()
+    for _ in range(8):
+        mem.record_game([(sk, 5, 1)], winner=1, my_player=1)
+    ab_book = AlphaBetaAgent(max_depth=6, memory=mem)
+    t0 = time.perf_counter()
+    chosen = ab_book.choose_action(s, time_limit=0.5)
+    assert chosen == 5
+    assert ab_book.last_search.nodes == 0
+    assert (time.perf_counter() - t0) < 0.01
+
+    # 3. HybridPortfolioAgent OpponentTracker adaptation across turns
+    champ = HybridPortfolioAgent(max_depth=4)
+    st = LiveGameState(rows=5, cols=5, win_k=4)
+    for _ in range(3):
+        if st.is_terminal():
+            break
+        my_act = champ.choose_action(st, time_limit=0.1)
+        st = st.apply_action(my_act)
+        if st.is_terminal():
+            break
+        # Opponent plays suboptimal edge move (worst-ordered move)
+        opp_act = st.order_actions(st.legal_actions())[-1]
+        st = st.apply_action(opp_act)
+    champ.choose_action(st, time_limit=0.1)
+    assert champ.opponent_tracker.moves_observed >= 2
+    champ.on_game_end([], winner=1, my_player=1)
+    assert champ.opponent_tracker.moves_observed == 0

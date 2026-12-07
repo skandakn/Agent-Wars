@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from agentwars.arena import run_arena
-from agentwars.core.baselines import RandomAgent
+from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
 from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
@@ -75,3 +75,64 @@ def test_gomoku9_hybrid_switches_cleanly():
     rnd = RandomAgent(seed=88)
     stats = run_arena(lambda: LiveGameState(9, 9, 5), champ, rnd, num_games=2, time_limit=0.45)
     assert stats.p1_wins == 2
+
+
+def test_hybrid_exact_endgame_solver_routing():
+    from agentwars.games.othello import OthelloState
+
+    champ = HybridPortfolioAgent(max_depth=6, endgame_threshold=10)
+    # 1. Nim endgame with <= 10 stones routes to exact_endgame solver (max_depth=64)
+    nim_end = NimState((1, 2, 4), player=1)  # XOR=7 -> take 3 from heap 2 -> (1, 2, 1) -> wait XOR(1,2)=3, wait (1,2,3) XOR=0!
+    move = champ.choose_action(nim_end, time_limit=0.2)
+    assert champ.last_search.engine == "exact_endgame"
+    nxt = nim_end.apply_action(move)
+    assert (nxt.heaps[0] ^ nxt.heaps[1] ^ nxt.heaps[2]) == 0
+
+    # 2. Othello 6x6 opening routes to MCTS when time_limit >= 0.4 and > 16 or > threshold
+    #    while endgame with <= 10 empty squares routes to exact_endgame solver
+    b_end = [1 if i % 2 == 0 else -1 for i in range(36)]
+    for empty_idx in (0, 5, 30, 35):
+        b_end[empty_idx] = 0
+    oth_end = OthelloState(size=6, board=tuple(b_end), player=1)
+    if oth_end.legal_actions():
+        champ.choose_action(oth_end, time_limit=0.2)
+        assert champ.last_search.engine in ("exact_endgame", "trivial")
+
+
+def test_hybrid_beats_greedy_across_four_games():
+    champ = HybridPortfolioAgent(max_depth=8)
+    greedy = GreedyHeuristicAgent()
+
+    for name, factory, n_games in (
+        ("Breakthrough", lambda: BreakthroughState(6, 6), 4),
+        ("Mancala", lambda: MancalaState(), 4),
+        ("DotsAndBoxes", lambda: DotsAndBoxesState(3, 3), 4),
+        ("Nim", lambda: NimState((3, 5, 7)), 4),
+    ):
+        stats = run_arena(factory, champ, greedy, num_games=n_games, time_limit=0.12)
+        assert stats.p1_wins >= stats.p2_wins and stats.p1_wins >= 2, (
+            f"{name}: Hybrid lost to Greedy: {stats}"
+        )
+
+
+def test_connect4_diagonal_threat_block_regression():
+    # Diagonal threat across cols 3..6: opponent (-1) at (5,3), (4,4), (3,5) and support under (2,6)
+    s = ConnectKState(6, 7, 4)
+    # Build playable diagonal threat at col 6 row 2 by filling cols 3..6 cleanly
+    moves = [
+        (3, -1), (4, 1), (4, -1),
+        (5, 1), (5, 1), (5, -1),
+        (6, 1), (6, 1), (6, 1),
+    ]
+    b = [0] * 42
+    heights = [0] * 7
+    for col, p in moves:
+        r = 5 - heights[col]
+        b[r * 7 + col] = p
+        heights[col] += 1
+    state = ConnectKState(
+        6, 7, 4, board=tuple(b), heights=tuple(heights), player=1, moves_played=len(moves)
+    )
+    ab = AlphaBetaAgent(max_depth=6)
+    # Opponent threatens immediate diagonal win at col 6 -> Agent MUST block at col 6
+    assert ab.choose_action(state, time_limit=0.3) == 6

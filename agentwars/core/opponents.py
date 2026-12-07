@@ -189,3 +189,134 @@ def build_50_opponents() -> list[BaseAgent]:
 
     assert len(opps) == 50, f"Expected 50 opponents, got {len(opps)}"
     return opps
+
+
+class OpponentTracker:
+    """Online opponent model estimating greediness, blunder rate, and search strength."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.moves_observed: int = 0
+        self.greedy_matches: int = 0
+        self.blunders: int = 0
+        self.top_order_matches: int = 0
+
+    def observe(self, state: GameState, opp_action: Any) -> None:
+        """Observe an opponent's move from `state` and update online statistics."""
+        legal = state.legal_actions()
+        if not legal or opp_action not in legal:
+            return
+
+        opp = state.current_player()
+        self.moves_observed += 1
+
+        ordered = state.order_actions(legal)
+        if opp_action in ordered[:2]:
+            self.top_order_matches += 1
+
+        # Evaluate all 1-ply replies to measure greediness & tactical blunders
+        best_eval = -math.inf
+        chosen_eval = -math.inf
+        missed_win = False
+        allowed_opp_win = False
+
+        for act in legal:
+            nxt = state.apply_action(act)
+            if nxt.is_terminal() and nxt.winner() == opp:
+                val = 1_000_000.0
+                if act != opp_action:
+                    missed_win = True
+            else:
+                val = nxt.evaluate(opp)
+            if val > best_eval:
+                best_eval = val
+            if act == opp_action:
+                chosen_eval = val
+                # Check if opponent's chosen move leaves an immediate 1-ply win
+                if not nxt.is_terminal() and nxt.current_player() == -opp:
+                    for reply in nxt.order_actions(nxt.legal_actions())[:6]:
+                        after = nxt.apply_action(reply)
+                        if after.is_terminal() and after.winner() == -opp:
+                            allowed_opp_win = True
+                            break
+
+        if chosen_eval >= best_eval - 1e-6:
+            self.greedy_matches += 1
+        if missed_win or allowed_opp_win or (best_eval - chosen_eval) > 150.0:
+            self.blunders += 1
+
+    def greediness(self) -> float:
+        return self.greedy_matches / max(1, self.moves_observed)
+
+    def blunder_rate(self) -> float:
+        return self.blunders / max(1, self.moves_observed)
+
+    def estimated_strength(self) -> str:
+        if self.moves_observed < 2:
+            return "unknown"
+        br = self.blunder_rate()
+        gr = self.greediness()
+        if br >= 0.35:
+            return "random"
+        if gr >= 0.75 and br <= 0.2:
+            return "greedy"
+        if br <= 0.1 and self.top_order_matches / max(1, self.moves_observed) >= 0.6:
+            return "tactical"
+        return "mixed"
+
+    def recommended_style(self) -> str:
+        """Return 'sharp' to exploit weak/greedy bots, or 'solid' against tactical searchers."""
+        strength = self.estimated_strength()
+        if strength in ("random", "greedy"):
+            return "sharp"
+        return "solid"
+
+
+def build_elite_50_opponents() -> list[BaseAgent]:
+    """Return 50 much stronger competitive opponents (no weak random fillers)."""
+    opps: list[BaseAgent] = []
+
+    # 1. Deep Alpha-Beta Masters (10)
+    for idx, (d, cap) in enumerate(
+        [(3, 50_000), (4, 50_000), (4, 150_000), (5, 80_000), (5, 200_000),
+         (6, 100_000), (6, 200_000), (7, 150_000), (7, 250_000), (8, 250_000)], 1
+    ):
+        opps.append(AlphaBetaAgent(name=f"EliteAB-D{d}-V{idx}", max_depth=d, tt_capacity=cap))
+
+    # 2. Tactical MCTS Specialists (10)
+    for idx, (exp, rdepth) in enumerate(
+        [(0.3, 30), (0.6, 40), (0.9, 50), (1.2, 45), (1.414, 60),
+         (1.6, 50), (1.8, 40), (2.0, 60), (2.4, 35), (1.0, 80)], 1
+    ):
+        opps.append(MCTSAgent(name=f"EliteMCTS-{idx}", exploration=exp, rollout_depth=rdepth, seed=700 + idx))
+
+    # 3. Hybrid Portfolio Challengers (10)
+    for idx, (thresh, d) in enumerate(
+        [(8, 4), (12, 5), (16, 5), (20, 6), (25, 6),
+         (30, 6), (36, 7), (42, 7), (50, 7), (60, 8)], 1
+    ):
+        opps.append(HybridPortfolioAgent(name=f"EliteHybrid-{idx}-D{d}", max_depth=d, mcts_branch_threshold=thresh))
+
+    # 4. Opening-Trap AlphaBeta Attackers (10)
+    for idx in range(1, 11):
+        depth = 4 + (idx % 3)
+        opps.append(
+            OpeningVariedAlphaBeta(
+                name=f"EliteTrap-D{depth}-{idx}",
+                max_depth=depth,
+                seed=800 + idx,
+                random_plies=1 + (idx % 2),
+            )
+        )
+
+    # 5. Fast Multi-Ply & Flat-MC Tacticians (10)
+    opps.append(GreedyHeuristicAgent(name="EliteGreedy-1Ply"))
+    for idx, eps in enumerate((0.02, 0.05, 0.08), 1):
+        opps.append(EpsilonGreedyAgent(name=f"EliteGreedyNoise-{idx}", eps=eps, seed=900 + idx))
+    for idx, rollouts in enumerate((12, 16, 20, 24, 30, 36), 1):
+        opps.append(FlatMonteCarloAgent(name=f"EliteFlatMC-{rollouts}", rollouts_per_move=rollouts, seed=950 + idx))
+
+    assert len(opps) == 50, f"Expected 50 elite opponents, got {len(opps)}"
+    return opps
