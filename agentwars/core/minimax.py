@@ -323,8 +323,6 @@ class AlphaBetaAgent(BaseAgent):
             return -WIN_SCORE + ply
 
         stand_pat = state.evaluate(player)
-        if q_depth <= 0:
-            return stand_pat
         actions = state.order_actions(state.legal_actions())
         if not actions:
             return stand_pat
