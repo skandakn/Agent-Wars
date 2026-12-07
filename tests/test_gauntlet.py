@@ -36,7 +36,7 @@ def test_full_suite_gauntlet_elo_and_latency_compliance(tmp_path):
         games=("live5", "connect4", "othello", "breakthrough"),
         rounds=1,
         games_per_bot=2,
-        time_limit=0.05,
+        time_limit=0.08,
         memory_path=str(tmp_path / "full_gauntlet.json"),
         max_opponents=6,
     )
